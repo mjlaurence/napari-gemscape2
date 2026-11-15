@@ -15,15 +15,29 @@ analysis widget's "Save analysis"). Regions are per movie, not the
 template's: a movie with a mask saved in its result dir (painted in the
 widget, see `results.save_mask`) is restricted to it, and one without
 is analyzed over the whole field -- the movie list marks which is which.
+
+A template analyzed within regions ("restrict to regions" on) asks more
+of the others (`batch.template_region_classes`, `batch.movie_mask`):
+only a movie whose own mask has a region of each of the template's
+region names can be run, and it is run within those regions alone. The
+rest are listed, greyed out, with what they lack.
+
 Movies with no results, and those whose mask changed since their results
-were saved (`results.mask_is_stale`), are ticked to start with.
+were saved (`results.mask_is_stale`), are ticked to start with. A movie
+whose results are already what the ticked steps would write
+(`batch.detect_track_is_current`, `diffusion_batch.analysis_is_current`)
+is marked "up to date" and left out while "Skip movies that are up to
+date" is on; the worker checks again step by step, so a movie whose
+tracks are current but whose analysis is not only has the analysis run.
 """
 
 from __future__ import annotations
 
+import html
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Optional
 
 from napari.qt.threading import thread_worker
 from qtpy.QtCore import QObject, Qt, Signal
@@ -39,6 +53,7 @@ from qtpy.QtWidgets import (
     QVBoxLayout,
 )
 
+from napari_gemscape2.batch import detect_track_is_current, missing_classes, quoted, template_region_classes
 from napari_gemscape2.pipeline import (
     SWITCH_COST,
     DetectTrackParams,
@@ -48,10 +63,12 @@ from napari_gemscape2.pipeline import (
 from napari_gemscape2.results import (
     has_mask,
     has_result,
+    mask_class_names,
     mask_is_stale,
     load_diffusion_summary,
     load_manifest,
     package_provenance,
+    result_class_names,
 )
 
 
@@ -69,6 +86,31 @@ class BatchPlan:
     detect_track: bool
     diffusion: bool
     write_config: bool
+    # Leave a step out for a movie whose results are already what it
+    # would write (`batch.detect_track_is_current`,
+    # `diffusion_batch.analysis_is_current`).
+    skip_current: bool = True
+    # The template's region names, when it was analyzed within regions:
+    # each movie is run within its own regions of those names only.
+    region_classes: Optional[list[str]] = None
+
+
+@dataclass
+class _Movie:
+    """One row of the dialog's list: what is on disk for it."""
+
+    image_path: Path
+    result_dir: Path
+    skipped: bool
+    has_bundle: bool = False
+    masked: bool = False
+    stale: bool = False
+    # Region names of its mask as painted now, and of its saved results.
+    mask_names: list[str] = field(default_factory=list)
+    result_names: list[str] = field(default_factory=list)
+    # Its results are already what each step would write.
+    detect_current: bool = False
+    analysis_current: bool = False
 
 
 def _detect_track_summary(params: dict) -> str:
@@ -116,7 +158,7 @@ class BatchDialog(QDialog):
         parent=None,
     ) -> None:
         super().__init__(parent)
-        from napari_gemscape2.diffusion_batch import settings_from_summary
+        from napari_gemscape2.diffusion_batch import DiffusionSettings, analysis_is_current, settings_from_summary
 
         self.setWindowTitle("Batch from this movie")
         self.setMinimumWidth(520)
@@ -127,12 +169,18 @@ class BatchDialog(QDialog):
         saved = load_diffusion_summary(template)
         self._diffusion_settings = settings_from_summary(saved) if saved is not None else None
         can_detect = self._detect_params.get("sigma") is not None
+        self._region_classes = template_region_classes(template)
 
         title = QLabel(f"<b>Template:</b> {template.name}")
         title.setWordWrap(True)
         note = QLabel(
             "Runs this movie's <i>saved</i> settings -- save it first if you changed anything. "
-            "Each movie uses its own painted mask, if it has one, and the whole field otherwise."
+            + (
+                f"It was analyzed within its regions named {html.escape(quoted(self._region_classes))}: only movies "
+                "with a region of that name painted are run, and only within it."
+                if self._region_classes
+                else "Each movie uses its own painted mask, if it has one, and the whole field otherwise."
+            )
         )
         note.setWordWrap(True)
         note.setStyleSheet("color: gray;")
@@ -157,29 +205,36 @@ class BatchDialog(QDialog):
         diffusion_label.setWordWrap(True)
         diffusion_label.setStyleSheet("color: gray; margin-left: 22px;")
 
+        detect_params = DetectTrackParams(**self._detect_params) if can_detect else None
+        diffusion_settings = (
+            DiffusionSettings(**{**self._diffusion_settings, "region_classes": self._region_classes})
+            if has_diffusion
+            else None
+        )
         self.file_list = QListWidget()
         for image_path, result_dir, skipped in entries:
-            item = QListWidgetItem()
-            item.setData(Qt.ItemDataRole.UserRole, (image_path, result_dir))
-            has_bundle = has_result(result_dir)
-            stale = mask_is_stale(result_dir)
-            tags = [
-                tag
-                for tag, on in (
-                    ("masked", has_mask(result_dir)),
-                    ("mask changed since results", stale),
-                    ("has results", has_bundle and not stale),
+            movie = _Movie(
+                image_path,
+                result_dir,
+                skipped,
+                has_bundle=has_result(result_dir),
+                masked=has_mask(result_dir),
+                stale=mask_is_stale(result_dir),
+                mask_names=mask_class_names(result_dir),
+                result_names=result_class_names(result_dir),
+            )
+            if movie.has_bundle:
+                movie.detect_current = detect_params is not None and detect_track_is_current(
+                    result_dir, detect_params, self._region_classes
                 )
-                if on
-            ]
-            item.setText(image_path.name + (f"   ({', '.join(tags)})" if tags else ""))
+                movie.analysis_current = diffusion_settings is not None and analysis_is_current(
+                    result_dir, diffusion_settings
+                )
+            item = QListWidgetItem()
+            item.setData(Qt.ItemDataRole.UserRole, movie)
             item.setToolTip(str(image_path))
             item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-            # Unanalyzed, unskipped movies are the usual batch, and so are
-            # those masked since they were analyzed; re-running any other
-            # analyzed one is a deliberate tick.
-            checked = (not has_bundle or stale) and not skipped
-            item.setCheckState(Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked)
+            item.setCheckState(Qt.CheckState.Unchecked)
             self.file_list.addItem(item)
 
         all_button = QPushButton("All")
@@ -197,6 +252,14 @@ class BatchDialog(QDialog):
         self.config_check.setToolTip(
             "A TOML config naming this template and these movies, so\n"
             "`gemscape2 detect-track` / `gemscape2 diffusion` can re-run it headless."
+        )
+
+        self.skip_check = QCheckBox("Skip movies that are up to date")
+        self.skip_check.setChecked(True)
+        self.skip_check.setToolTip(
+            "Leave out a movie whose saved results were already made with these\n"
+            "settings (and its mask as it is now), and any single step that is.\n"
+            "Untick to run them again anyway."
         )
 
         self.warning = QLabel("")
@@ -217,13 +280,29 @@ class BatchDialog(QDialog):
         layout.addWidget(diffusion_label)
         layout.addLayout(select_row)
         layout.addWidget(self.file_list, 1)
+        layout.addWidget(self.skip_check)
         layout.addWidget(self.config_check)
         layout.addWidget(self.warning)
         layout.addWidget(self.buttons)
 
         self.detect_check.toggled.connect(self._refresh)
         self.diffusion_check.toggled.connect(self._refresh)
+        self.skip_check.toggled.connect(self._refresh)
         self.file_list.itemChanged.connect(self._refresh)
+        self._refresh()
+        # Unanalyzed, unskipped movies are the usual batch, and so are
+        # those masked since they were analyzed; re-running any other
+        # analyzed one is a deliberate tick.
+        self.file_list.blockSignals(True)
+        for item in self._items():
+            movie = item.data(Qt.ItemDataRole.UserRole)
+            if (
+                item.flags() & Qt.ItemFlag.ItemIsEnabled
+                and not movie.skipped
+                and (not movie.has_bundle or movie.stale)
+            ):
+                item.setCheckState(Qt.CheckState.Checked)
+        self.file_list.blockSignals(False)
         self._refresh()
 
     def _items(self) -> list[QListWidgetItem]:
@@ -235,13 +314,52 @@ class BatchDialog(QDialog):
             if item.flags() & Qt.ItemFlag.ItemIsEnabled:
                 item.setCheckState(state)
 
+    def _blocked(self, movie: _Movie, detect: bool) -> str:
+        """Why `movie` can't be run with the ticked steps, or ""."""
+        if not detect and not movie.has_bundle:
+            # Diffusion alone needs tracks already on disk.
+            return "no results yet"
+        if self._region_classes:
+            # Detect + track reads the movie's mask; diffusion alone, the
+            # regions its saved tracks were made within.
+            if detect:
+                missing = missing_classes(movie.mask_names, self._region_classes)
+                if missing:
+                    return f"no {quoted(missing)} region painted"
+            else:
+                missing = missing_classes(movie.result_names, self._region_classes)
+                if missing:
+                    return f"results not made within {quoted(missing)}"
+        return ""
+
+    def _current(self, movie: _Movie, detect: bool, diffusion: bool) -> bool:
+        """Whether `movie`'s results are already what the ticked steps would write."""
+        if not movie.has_bundle or not (detect or diffusion):
+            return False
+        return (not detect or movie.detect_current) and (not diffusion or movie.analysis_current)
+
     def _refresh(self, *_args) -> None:
         detect = self.detect_check.isChecked()
+        diffusion = self.diffusion_check.isChecked()
+        skip = self.skip_check.isChecked()
         self.file_list.blockSignals(True)
         for item in self._items():
-            _image_path, result_dir = item.data(Qt.ItemDataRole.UserRole)
-            # Diffusion alone needs tracks already on disk.
-            usable = detect or has_result(result_dir)
+            movie = item.data(Qt.ItemDataRole.UserRole)
+            blocked = self._blocked(movie, detect)
+            current = self._current(movie, detect, diffusion)
+            if blocked:
+                state = blocked
+            elif current:
+                state = "up to date"
+            elif movie.stale:
+                state = "mask changed since results"
+            elif movie.has_bundle:
+                state = "has results, not up to date"
+            else:
+                state = ""
+            tags = [tag for tag in ("masked" if movie.masked else "", state) if tag]
+            item.setText(movie.image_path.name + (f"   ({', '.join(tags)})" if tags else ""))
+            usable = not blocked and not (skip and current)
             flags = item.flags()
             item.setFlags(
                 flags | Qt.ItemFlag.ItemIsEnabled if usable else flags & ~Qt.ItemFlag.ItemIsEnabled
@@ -251,25 +369,36 @@ class BatchDialog(QDialog):
         self.file_list.blockSignals(False)
 
         jobs = self.jobs()
-        steps = detect or self.diffusion_check.isChecked()
+        steps = detect or diffusion
         self.run_button.setEnabled(bool(jobs) and steps)
         self.run_button.setText(f"Run {len(jobs)}" if jobs else "Run")
-        overwritten = sum(has_result(job.result_dir) for job in jobs)
+        overwritten = sum(
+            movie.has_bundle and not (skip and movie.detect_current) for movie in self._checked_movies()
+        )
+        n_blocked = sum(bool(self._blocked(item.data(Qt.ItemDataRole.UserRole), detect)) for item in self._items())
+        notes = []
         if detect and overwritten:
-            self.warning.setText(
-                f"{overwritten} of these already have results -- detect+track replaces them."
+            notes.append(f"{overwritten} of these already have results -- detect+track replaces them.")
+        if not steps:
+            notes.append("Pick at least one step.")
+        if self._region_classes and n_blocked:
+            notes.append(
+                f"{n_blocked} movie{'s' if n_blocked != 1 else ''} can't be run: paint a region named "
+                f"{quoted(self._region_classes)} on each first."
+                if detect
+                else f"{n_blocked} movie{'s' if n_blocked != 1 else ''} can't be run without detect + track."
             )
-        elif not steps:
-            self.warning.setText("Pick at least one step.")
-        else:
-            self.warning.setText("")
+        self.warning.setText(" ".join(notes))
 
-    def jobs(self) -> list[BatchJob]:
+    def _checked_movies(self) -> list[_Movie]:
         return [
-            BatchJob(*item.data(Qt.ItemDataRole.UserRole))
+            item.data(Qt.ItemDataRole.UserRole)
             for item in self._items()
             if item.checkState() == Qt.CheckState.Checked
         ]
+
+    def jobs(self) -> list[BatchJob]:
+        return [BatchJob(movie.image_path, movie.result_dir) for movie in self._checked_movies()]
 
     def plan(self) -> BatchPlan:
         return BatchPlan(
@@ -279,6 +408,8 @@ class BatchDialog(QDialog):
             detect_track=self.detect_check.isChecked(),
             diffusion=self.diffusion_check.isChecked(),
             write_config=self.config_check.isChecked(),
+            skip_current=self.skip_check.isChecked(),
+            region_classes=self._region_classes,
         )
 
 
@@ -301,7 +432,12 @@ def run_batch_worker(plan: BatchPlan, cancel_event: threading.Event, emitter: Ba
     checkpoint. Returns whether it ran to the end."""
     from napari_gemscape2 import units
     from napari_gemscape2.batch import detect_track_bundle
-    from napari_gemscape2.diffusion_batch import DiffusionSettings, analyze_bundle, settings_from_summary
+    from napari_gemscape2.diffusion_batch import (
+        DiffusionSettings,
+        analysis_is_current,
+        analyze_bundle,
+        settings_from_summary,
+    )
 
     detect_params = (
         DetectTrackParams(**detect_track_params_from_manifest(load_manifest(plan.template)))
@@ -309,7 +445,12 @@ def run_batch_worker(plan: BatchPlan, cancel_event: threading.Event, emitter: Ba
         else None
     )
     diffusion_settings = (
-        DiffusionSettings(**settings_from_summary(load_diffusion_summary(plan.template) or {}))
+        DiffusionSettings(
+            **{
+                **settings_from_summary(load_diffusion_summary(plan.template) or {}),
+                "region_classes": plan.region_classes,
+            }
+        )
         if plan.diffusion
         else None
     )
@@ -337,7 +478,12 @@ def run_batch_worker(plan: BatchPlan, cancel_event: threading.Event, emitter: Ba
         emitter.job_started.emit(index, job.image_path.name)
         notes: list[str] = []
         try:
-            if detect_params is not None:
+            tracked = False
+            if detect_params is not None and plan.skip_current and detect_track_is_current(
+                job.result_dir, detect_params, plan.region_classes
+            ):
+                notes.append("detect+track up to date")
+            elif detect_params is not None:
                 extra = detect_track_bundle(
                     job.image_path,
                     job.result_dir,
@@ -345,11 +491,18 @@ def run_batch_worker(plan: BatchPlan, cancel_event: threading.Event, emitter: Ba
                     packages=packages,
                     progress_callback=detect_progress,
                     cancel_event=cancel_event,
+                    region_classes=plan.region_classes,
                 )
+                tracked = True
                 emitter.bundle_written.emit(index, extra["n_tracks"])
                 notes.append(f"{extra['n_points']} points, {extra['n_tracks']} tracks")
                 notes.extend(f"! {note}" for note in extra.get("metadata_notes") or ())
-            if diffusion_settings is not None:
+            # New tracks always need a new analysis; saved ones may have it already.
+            if diffusion_settings is not None and plan.skip_current and not tracked and analysis_is_current(
+                job.result_dir, diffusion_settings
+            ):
+                notes.append("diffusion analysis up to date")
+            elif diffusion_settings is not None:
                 emitter.progress.emit(0, 0, "diffusion likelihoods")
                 report = analyze_bundle(job.result_dir, diffusion_settings, progress=diffusion_progress)
                 notes.append(

@@ -89,6 +89,19 @@ def sync_table(labels: np.ndarray, regions: Regions) -> Regions:
     return regions
 
 
+def keep_classes(labels: np.ndarray, regions: Regions, classes) -> tuple[np.ndarray, Regions]:
+    """`(labels, regions)` with only the regions named in `classes` left:
+    every other label becomes background. What a batch from a template
+    analyzed within named regions runs each movie on
+    (`batch.movie_mask`). The inputs are not modified; a name nothing is
+    painted with is simply absent from the returned table."""
+    names = set(classes)
+    keep = [label for label, region in regions.table.items() if region.class_ in names]
+    kept = np.where(np.isin(labels, keep), labels, 0).astype(labels.dtype, copy=False)
+    table = {label: Region(regions.table[label].class_) for label in keep}
+    return kept, sync_table(kept, Regions(table=table))
+
+
 def region_areas_px(labels: np.ndarray) -> dict[int, int]:
     """`{label: pixel count}` for every nonzero label present."""
     counts = np.bincount(labels.ravel())

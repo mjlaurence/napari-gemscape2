@@ -77,7 +77,7 @@ import numpy as np
 import polars as pl
 import tifffile
 
-from napari_gemscape2.regions import LABELS_DTYPE, Regions
+from napari_gemscape2.regions import LABELS_DTYPE, Regions, keep_classes
 
 POINTS_FILENAME = "points.parquet"
 TRACKS_FILENAME = "tracks.parquet"
@@ -284,15 +284,46 @@ def has_mask(result_dir: str | Path) -> bool:
     return (result_dir / MASK_REGIONS_FILENAME).exists() and (result_dir / MASK_LABELS_FILENAME).exists()
 
 
+def _class_names(path: Path) -> list[str]:
+    if not path.exists():
+        return []
+    return Regions.from_json(json.loads(path.read_text(encoding="utf-8"))).class_names()
+
+
+def mask_class_names(result_dir: str | Path) -> list[str]:
+    """The region names of the movie's mask (`mask.json`), without
+    reading the image; empty without a mask."""
+    return _class_names(Path(result_dir) / MASK_REGIONS_FILENAME) if has_mask(result_dir) else []
+
+
+def result_class_names(result_dir: str | Path) -> list[str]:
+    """The region names the results here were made with
+    (`regions.json`), without reading the image; empty without regions."""
+    return _class_names(Path(result_dir) / REGIONS_FILENAME) if has_regions(result_dir) else []
+
+
 def mask_is_stale(result_dir: str | Path) -> bool:
     """Whether results are saved here but the movie's mask has changed
-    since they were made: painted, repainted, renamed or erased."""
+    since they were made: painted, repainted, renamed or erased.
+
+    Results a batch made within named regions only (the manifest's
+    `region_classes`, see `batch.movie_mask`) are current while the mask's
+    regions of those names are the ones they were made with, whatever
+    else is painted beside them."""
     if not has_result(result_dir):
         return False
-    return not _same_mask(load_mask(result_dir), load_regions(result_dir))
+    mask, made_with = load_mask(result_dir), load_regions(result_dir)
+    if same_mask(mask, made_with):
+        return False
+    classes = (load_manifest(result_dir).get("params") or {}).get("region_classes")
+    if classes and mask[0] is not None:
+        return not same_mask(keep_classes(*mask, classes), made_with)
+    return True
 
 
-def _same_mask(a: tuple, b: tuple) -> bool:
+def same_mask(a: tuple, b: tuple) -> bool:
+    """Whether two `(labels, regions)` masks are the same pixels and names
+    (two absent ones, `(None, None)`, are the same)."""
     (labels_a, regions_a), (labels_b, regions_b) = a, b
     if labels_a is None or labels_b is None:
         return labels_a is None and labels_b is None

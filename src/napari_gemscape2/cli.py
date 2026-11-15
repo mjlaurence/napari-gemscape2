@@ -14,7 +14,7 @@ from typing import Optional
 import typer
 
 from napari_gemscape2 import units
-from napari_gemscape2.batch import detect_track_bundle
+from napari_gemscape2.batch import detect_track_bundle, movie_mask, quoted
 from napari_gemscape2.results import (
     has_mask,
     has_result,
@@ -62,6 +62,19 @@ def _describe_template(template: Path, inherited: dict, overrides: dict) -> None
         typer.echo(f"  overridden in this config: {', '.join(overridden)}")
 
 
+def _region_classes(cfg: dict) -> Optional[list[str]]:
+    """The config's `region_classes`: the region names every movie is run
+    within (and must have painted), as "Batch from this movie…" writes
+    them for a template analyzed within regions. None: each movie's own
+    mask, or the whole field."""
+    names = cfg.get("region_classes")
+    if names is None:
+        return None
+    if not isinstance(names, list) or not all(isinstance(name, str) for name in names):
+        raise typer.BadParameter("`region_classes` must be a list of region names", param_hint="CONFIG")
+    return names or None
+
+
 def _result_dir(entry: dict, results_root: Path) -> Path:
     return results_root / entry.get("result_id", Path(entry["path"]).stem)
 
@@ -78,6 +91,10 @@ def detect_track(
         # napari widget (its manifest.json) -- sigma, detector, camera,
         # linking, point/track filters. Keys under [params] override it.
         template = "results/beads_dense"
+        # Optional: run every movie within its regions of these names
+        # only. A movie whose saved mask has none is skipped (and the
+        # command exits with an error once the rest are done).
+        region_classes = ["cell body"]
 
         [params]
         sigma = 1.3      # PSF width, px (required unless the template has it)
@@ -119,14 +136,25 @@ def detect_track(
     import napari_gemscape2
 
     packages = package_provenance(spotsolve, napari_gemscape2)
+    region_classes = _region_classes(cfg)
+    if region_classes:
+        typer.echo(f"within the regions named {quoted(region_classes)} only")
 
+    failed = 0
     for entry in cfg["inputs"]:
         image_path = _resolve(base, entry["path"])
         result_id = entry.get("result_id", image_path.stem)
 
         typer.echo(f"[{result_id}] {image_path}")
         result_dir = results_root / result_id
-        if has_mask(result_dir):
+        if region_classes:
+            try:
+                movie_mask(result_dir, region_classes)
+            except ValueError as exc:
+                typer.echo(f"  ! skipped: {exc}")
+                failed += 1
+                continue
+        elif has_mask(result_dir):
             typer.echo("  restricted to its saved regions mask")
         manifest_extra = detect_track_bundle(
             image_path,
@@ -136,6 +164,7 @@ def detect_track(
             pixel_size_um=entry.get("pixel_size_um"),
             dt_s=entry.get("dt_s"),
             exposure_s=entry.get("exposure_s"),
+            region_classes=region_classes,
         )
         # The two numbers every physical column in this bundle was
         # computed with, and where they came from -- the headless
@@ -157,6 +186,8 @@ def detect_track(
             f"  -> {result_dir}  "
             f"({manifest_extra['n_points']} points, {manifest_extra['n_tracks']} tracks)"
         )
+    if failed:
+        raise typer.Exit(code=1)
 
 
 @app.command("diffusion")
@@ -207,6 +238,9 @@ def diffusion(
         exposure_s = 0.01       # optional: overrides each bundle's recorded one
         min_track_length = 1    # which tracks pass (passes_filters, ensemble)
         filters = { D_info_bits = [1.0, inf], flux_mean = [800.0, inf] }
+    A top-level `region_classes = ["cell body"]` (see detect-track) analyzes
+    only the tracks within regions of those names, and skips a bundle
+    whose tracks have none.
     The ensemble's deconvolution has no settings: its smoothness is chosen
     by the data (diffusionkit's `gridpost.deconvolve`).
     An [[inputs]] entry's own `exposure_s` wins over both.
@@ -231,6 +265,9 @@ def diffusion(
             inherited = settings_from_summary(saved)
             _describe_template(template, inherited, diff_cfg)
     settings_cfg = {**inherited, **diff_cfg}
+    # The config's own `region_classes` (above [diffusion]) is the one detect-track ran with.
+    if "region_classes" not in diff_cfg:
+        settings_cfg["region_classes"] = _region_classes(cfg)
     if {"msd_max_lag", "msd_alpha_max_lag"} & set(diff_cfg) and "msd_lag_fraction" not in diff_cfg:
         # Lags asked for here replace shares the template was saved with.
         settings_cfg.pop("msd_lag_fraction", None)

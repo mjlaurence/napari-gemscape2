@@ -10,17 +10,22 @@ is set (likewise), and writes the same files
 through the same `diffusion` functions, so a bundle analyzed by
 `gemscape2 diffusion` reopens in the widget exactly like one analyzed
 there.
+
+`analysis_is_current` says whether a bundle's saved analysis is already
+the one `analyze_bundle` would write, so a batch can leave it alone.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, fields
+import math
+from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 from typing import Callable, Optional
 
 import polars as pl
 from diffusionkit import Acquisition
 
+from napari_gemscape2.batch import missing_classes, quoted
 from napari_gemscape2.diffusion import (
     EXPOSURE_CLAMP_FRACTION,
     GRID_FIELDS,
@@ -38,6 +43,7 @@ from napari_gemscape2.diffusion import (
     posterior_options,
     posterior_results_table,
     region_class_groups,
+    tracks_fingerprint,
     tracks_summary_table,
     tracks_to_diffusionkit_df,
 )
@@ -45,7 +51,15 @@ from napari_gemscape2.fbm import analyze_fbm, fbm_options, joint_grid
 from napari_gemscape2.outputs import analysis_outputs
 from napari_gemscape2.pipeline import FilterSpec, track_features_df
 from napari_gemscape2.regions import Regions
-from napari_gemscape2.results import frame_shape_px, load_result, package_provenance, write_diffusion_results
+from napari_gemscape2.results import (
+    LOGLIK_D_FILENAME,
+    TRACKS_SUMMARY_FILENAME,
+    frame_shape_px,
+    load_diffusion_summary,
+    load_result,
+    package_provenance,
+    write_diffusion_results,
+)
 from napari_gemscape2.spatial import N_SHUFFLES, analyze_spatial, spatial_columns, spatial_options
 from napari_gemscape2.viewer import layer_units_metadata, region_classes
 
@@ -85,8 +99,14 @@ class DiffusionSettings:
     # track is fitted either way, as the widget does by default.
     min_track_length: int = 1
     filters: FilterSpec = field(default_factory=dict)
+    # When set, only the tracks made within regions of these names are
+    # analyzed, and a bundle whose tracks have none is refused: what a
+    # batch from a template analyzed within regions asks for
+    # (`batch.template_region_classes`). None: every track.
+    region_classes: Optional[list[str]] = None
 
     def __post_init__(self):
+        self.region_classes = list(self.region_classes) if self.region_classes else None
         self.msd_window  # validates
         fbm_options(self.min_frames, grid=self.alpha_D_grid), joint_grid(self.alpha_D_grid)  # validate
         self.spatial_options()
@@ -131,6 +151,8 @@ def settings_from_summary(summary: dict) -> dict:
             if record.get("ranges")
             else None
         ),
+        # Set by a batch from a template analyzed within regions; the widget's own save has none.
+        "region_classes": summary.get("region_classes"),
     }
     return {key: value for key, value in out.items() if value is not None}
 
@@ -184,6 +206,86 @@ def run_exposure(exposure_s: Optional[float], dt_s: float) -> float:
     return min(exposure_s, dt_s)
 
 
+def tracks_within(tracks_df: pl.DataFrame, regions: Optional[Regions], region_classes: list[str]) -> pl.DataFrame:
+    """The rows of `tracks_df` made within the bundle's regions named in
+    `region_classes`. Raises ValueError unless the bundle has a region of
+    each name: its tracks were then made somewhere else."""
+    names = set(region_classes)
+    labels = [label for label, region in (regions.table if regions else {}).items() if region.class_ in names]
+    missing = missing_classes((regions.table[label].class_ for label in labels), region_classes)
+    if missing or "region" not in tracks_df.columns:
+        raise ValueError(
+            f"its tracks were not made within a region named {quoted(missing or region_classes)} "
+            "-- run detect + track on it first"
+        )
+    return tracks_df.filter(pl.col("region").is_in(labels))
+
+
+@dataclass
+class _BundleTracks:
+    """A bundle's tracks as a run reads them, and the acquisition it runs with."""
+
+    track_points: pl.DataFrame  # `bundle_track_table`'s
+    diffkit_tracks: pl.DataFrame  # `tracks_to_diffusionkit_df`'s
+    manifest: dict
+    pixel_size_um: float
+    dt_s: float
+    exposure_s: float
+    units_known: bool
+
+
+def _bundle_tracks(result_dir: Path, settings: DiffusionSettings) -> _BundleTracks:
+    """What `analyze_bundle` runs on; raises ValueError for a bundle it can't run on."""
+    _points, tracks_df, manifest, _labels, regions = load_result(result_dir)
+    if tracks_df.height == 0 or "track_id" not in tracks_df.columns:
+        raise ValueError("the bundle has no tracks")
+    if "se_x" not in tracks_df.columns or "se_y" not in tracks_df.columns:
+        raise ValueError("the tracks have no se_x/se_y (localization error) columns")
+    if settings.region_classes:
+        tracks_df = tracks_within(tracks_df, regions, settings.region_classes)
+        if tracks_df.height == 0:
+            raise ValueError(f"the bundle has no tracks within {quoted(settings.region_classes)}")
+
+    params = manifest.get("params", {})
+    units = layer_units_metadata(
+        params.get("pixel_size_um"), params.get("dt_s"), result_dir, params.get("exposure_s")
+    )
+    pixel_size_um, dt_s = units["pixel_size_um"], units["dt_s"]
+    exposure_s = run_exposure(
+        settings.exposure_s if settings.exposure_s is not None else units["exposure_s"], dt_s
+    )
+    track_points = bundle_track_table(tracks_df, pixel_size_um, dt_s, regions)
+    diffkit_tracks = tracks_to_diffusionkit_df(track_points, pixel_size_um, dt_s)
+    return _BundleTracks(
+        track_points, diffkit_tracks, manifest, pixel_size_um, dt_s, exposure_s, units["units_known"]
+    )
+
+
+def analysis_is_current(result_dir: str | Path, settings: DiffusionSettings) -> bool:
+    """Whether the analysis saved in `result_dir` is already the one
+    `analyze_bundle` would write with `settings` (a template's): the same
+    settings and exposure, fitted on the bundle's tracks as they are now
+    (`diffusion.tracks_fingerprint`). The number of spatial classes is
+    each movie's own and not compared; nor are the package versions."""
+    result_dir = Path(result_dir)
+    saved = load_diffusion_summary(result_dir)
+    if saved is None or not all((result_dir / name).exists() for name in (TRACKS_SUMMARY_FILENAME, LOGLIK_D_FILENAME)):
+        return False
+    try:
+        was = DiffusionSettings(**settings_from_summary(saved))
+        if replace(was, exposure_s=settings.exposure_s, spatial_n_classes=settings.spatial_n_classes) != settings:
+            return False
+        bundle = _bundle_tracks(result_dir, settings)
+        return (
+            math.isclose(saved["exposure_s"], bundle.exposure_s)
+            and math.isclose(saved["dt_s"], bundle.dt_s)
+            and saved.get("tracks_sha256") == tracks_fingerprint(bundle.diffkit_tracks)
+        )
+    except (OSError, TypeError, ValueError, KeyError):
+        # Unreadable, or a bundle this run could not use: not current.
+        return False
+
+
 @dataclass
 class BundleReport:
     n_tracks: int
@@ -202,27 +304,15 @@ def analyze_bundle(
     progress: Optional[Callable[[int, int], None]] = None,
 ) -> BundleReport:
     """Run the grid posteriors over one bundle's tracks and save the
-    analysis into it (`results.write_diffusion_results`)."""
+    analysis into it (`results.write_diffusion_results`). With
+    `settings.region_classes`, over the tracks within regions of those
+    names only."""
     if settings.alpha_D_tau_ref_s is not None:
         fbm_options(settings.min_frames, settings.alpha_D_tau_ref_s)  # validates before any work
     result_dir = Path(result_dir)
-    _points, tracks_df, manifest, _labels, regions = load_result(result_dir)
-    if tracks_df.height == 0 or "track_id" not in tracks_df.columns:
-        raise ValueError("the bundle has no tracks")
-    if "se_x" not in tracks_df.columns or "se_y" not in tracks_df.columns:
-        raise ValueError("the tracks have no se_x/se_y (localization error) columns")
-
-    params = manifest.get("params", {})
-    units = layer_units_metadata(
-        params.get("pixel_size_um"), params.get("dt_s"), result_dir, params.get("exposure_s")
-    )
-    pixel_size_um, dt_s = units["pixel_size_um"], units["dt_s"]
-    exposure_s = run_exposure(
-        settings.exposure_s if settings.exposure_s is not None else units["exposure_s"], dt_s
-    )
-
-    track_points = bundle_track_table(tracks_df, pixel_size_um, dt_s, regions)
-    diffkit_tracks = tracks_to_diffusionkit_df(track_points, pixel_size_um, dt_s)
+    bundle = _bundle_tracks(result_dir, settings)
+    track_points, diffkit_tracks, manifest = bundle.track_points, bundle.diffkit_tracks, bundle.manifest
+    pixel_size_um, dt_s, exposure_s = bundle.pixel_size_um, bundle.dt_s, bundle.exposure_s
     base, _hideable = base_track_table(diffkit_tracks, track_points)
 
     acquisition = Acquisition(dt_s=dt_s, exposure_s=exposure_s)
@@ -251,6 +341,9 @@ def analyze_bundle(
         pixel_size_um=pixel_size_um, frame_shape_px=frame_shape_px(result_dir, manifest),
     )
     summary["tracks_summary_filters"] = filter_record(settings.min_track_length, settings.filters)
+    if settings.region_classes:
+        # Only these regions' tracks were analyzed (`tracks_within`).
+        summary["region_classes"] = list(settings.region_classes)
     import diffusionkit
     import napari_gemscape2
 
@@ -261,7 +354,7 @@ def analyze_bundle(
         n_fitted=len(analysis.fitted_ids),
         n_passing=base.height if ids is None else len(ids),
         exposure_s=exposure_s,
-        units_known=units["units_known"],
+        units_known=bundle.units_known,
         pixel_size_um=pixel_size_um,
         dt_s=dt_s,
     )

@@ -72,6 +72,10 @@ restricts each movie to its own saved mask (whole field without one), the
 row shows a mask glyph while it has one (`ExperimentEntry.has_regions`),
 and the glyph turns amber when the mask was edited after the results were
 saved (`ExperimentEntry.mask_stale`) -- those are the movies to re-run.
+A template analyzed within regions narrows that: only movies with a
+region of each of its region names are run, within those regions alone
+(`batch.movie_mask`), and movies already analyzed with the template's
+settings are left alone (see `widgets/batch_dialog.py`).
 
 Runs write **nothing** until "Save results" is pressed
 (`_save_result`). The filter histograms on both tabs are the reason:
@@ -699,6 +703,7 @@ class ExperimentListWidget(QWidget):
                     template=plan.template,
                     inputs=[(job.image_path, job.result_dir.name) for job in plan.jobs],
                     diffusion=plan.diffusion,
+                    region_classes=plan.region_classes,
                 )
                 self._batch_log.append(f"config: {config_path}")
             except Exception as exc:

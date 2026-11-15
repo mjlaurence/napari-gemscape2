@@ -152,6 +152,15 @@ the mask is edited after that -- repainted, renamed, or erased -- the glyph turn
 amber, and the batch dialog ticks that movie to be run again. So you can also
 batch first, then mask the movies that need it and batch again.
 
+That is a batch from a template analyzed over the whole field. A template
+analyzed with "restrict to regions" on asks more of the other movies: each must
+have a region with the same name as each of the template's painted in its own
+mask, and is detected, tracked and analyzed within those regions alone. If the
+template was analyzed within a region named "cell body", a movie is only run
+once it has a "cell body" region of its own, and anything else painted on it (an
+"axon", say) is left out of that run. Movies without the region are listed
+greyed out in the batch dialog, with what they lack. Names must match exactly.
+
 Reopening a row that already has a bundle resumes it: the saved points are the
 session's detections, so Track links them without re-running detect, and the
 movie's mask comes back as the picked regions layer.
@@ -329,6 +338,19 @@ background, one movie at a time, turning each row green as its bundle is
 written. It also writes `results/batch_<template>.toml`, the config the CLI
 below reads, so the same batch can be re-run headless.
 
+A movie whose saved results were already made with the template's settings (and
+its mask as it is now) is marked "up to date" and left out, so pressing *All*
+after adding movies or changing the template only runs what needs it. This is
+checked per step: a movie whose tracks are current but whose diffusion analysis
+is not only has the analysis run. Untick *Skip movies that are up to date* to
+run them again anyway. A movie with results that are not up to date (other
+settings, or another mask) is marked so and left for you to tick, since detect +
+track replaces what it has.
+
+If the template was analyzed with "restrict to regions" on, only movies with a
+region of the same name painted can be run, each within that region alone (see
+Regions above).
+
 Headless batch run (see `pyproject.toml`'s `[project.scripts]` entry `gemscape2`):
 
 ```
@@ -348,11 +370,16 @@ copied by hand. Any key written under `[params]` or `[diffusion]` overrides
 the template's. Regions are per movie, not the template's: an input whose result
 folder already holds a painted mask (`mask.tif` + `mask.json`, saved as you
 paint it in the widget) is restricted to it, and one without is analyzed over
-the whole field.
+the whole field. With `region_classes` set, every input is instead run within
+its regions of those names alone, and one whose mask lacks them is skipped (the
+command then exits with an error after the rest). "Batch from this movie…"
+writes that key when its template was analyzed within regions; unlike the
+dialog, the CLI runs every input it is given, up to date or not.
 
 ```toml
 results_root = "results"
 template = "results/beads_dense"   # optional
+region_classes = ["cell body"]     # optional: only within regions of these names
 
 [[inputs]]
 path = "data/beads_timelapse_dense_2.tif"
