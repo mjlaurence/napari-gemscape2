@@ -31,7 +31,7 @@ import json
 import os
 import re
 import threading
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Iterable, Optional, Sequence
 
@@ -53,6 +53,7 @@ from napari_gemscape2.results import (
     load_manifest,
     load_mask,
     load_regions,
+    mask_class_names,
     result_class_names,
     same_mask,
     write_result,
@@ -95,6 +96,42 @@ def region_folders(region_classes: Sequence[str]) -> dict[str, str]:
             raise ValueError(f"the regions {quoted([clash, region])} would share the results folder {folder!r}")
         folders[region] = folder
     return folders
+
+
+@dataclass
+class RegionResult:
+    """What a batch within one region of a movie's mask has left for it."""
+
+    region: str
+    # Where that batch writes the movie's bundle (`region_results_root`).
+    result_dir: Path
+    analyzed: bool = False
+    n_tracks: Optional[int] = None
+    # The region was repainted since its results were made.
+    stale: bool = False
+
+
+def region_results(result_dir: str | Path) -> list[RegionResult]:
+    """One `RegionResult` per region painted in the mask of the movie
+    whose own result folder is `result_dir`, in label order: whether a
+    batch within that region has written its bundle
+    (`<results_root>/<region>/<movie>/`), how many tracks it holds, and
+    whether the region was repainted since. Empty for a movie without a
+    mask."""
+    result_dir = Path(result_dir)
+    found = []
+    for region in mask_class_names(result_dir):
+        result = RegionResult(region, region_results_root(result_dir.parent, region) / result_dir.name)
+        if has_result(result.result_dir):
+            result.analyzed = True
+            try:
+                result.n_tracks = (load_manifest(result.result_dir).get("params") or {}).get("n_tracks")
+                result.stale = mask_changed(result.result_dir, [region], result_dir)
+            except (OSError, ValueError):
+                # Unreadable, or named in the mask's table with no pixels left.
+                result.stale = True
+        found.append(result)
+    return found
 
 
 def quoted(names: Iterable[str]) -> str:

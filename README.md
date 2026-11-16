@@ -178,8 +178,17 @@ template's own movie is run with the rest, so each region folder holds it too.
 A character a folder name can't hold (`/`, `:`, ...) becomes `_`. Each region
 folder is a results folder like any other: `gemscape2 view "results/cell
 body/movie_1"` opens one of its bundles, and the config written into it re-runs
-or pools that region alone. The rows of the experiment list still show each
-movie's own bundle (`results/<movie>/`), which these runs leave as it is.
+or pools that region alone.
+
+These runs leave each movie's own bundle (`results/<movie>/`) as it is, so a
+row of the experiment list without one follows the region folders instead. Its
+dot is green once every region painted on that movie has been analyzed, and
+orange while only some have -- a movie with a "cell body" and a "primary
+dendrite" painted, batched from a template that only had a cell body, stays
+orange until the dendrite is run too. The row reads "1 of 2 regions analyzed"
+(or the tracks found, once all are), its tooltip lists each region, and the mask
+glyph turns amber when a region was repainted after its results were made.
+Selecting such a row still shows the movie and its mask, not a region's tracks.
 
 Reopening a row that already has a bundle resumes it: the saved points are the
 session's detections, so Track links them without re-running detect, and the
@@ -355,7 +364,8 @@ movie selected in the experiment list, press **Batch from this movie…**. In
 the dialog, tick the other movies (unanalyzed ones are pre-ticked) and the
 steps: detect + track, diffusion analysis, or both. The batch runs in the
 background, one movie at a time, turning each row green as its bundle is
-written. It also writes `results/batch_<template>.toml`, the config the CLI
+written (or, for a batch within regions, orange and then green as its regions
+are). It also writes `results/batch_<template>.toml`, the config the CLI
 below reads, so the same batch can be re-run headless.
 
 A movie whose saved results were already made with the template's settings (and

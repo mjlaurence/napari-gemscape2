@@ -77,7 +77,10 @@ region of each of its region names are run, within those regions alone
 (`batch.movie_mask`), and movies already analyzed with the template's
 settings are left alone (see `widgets/batch_dialog.py`). Those runs
 write to a results folder per region (`results/<region>/<movie>/`), not
-to the rows' own bundles, so the rows keep their status.
+to the rows' own bundles. A row without a bundle of its own follows them
+instead (`ExperimentEntry.region_results`): its dot is green once every
+region painted on the movie has been analyzed, orange while only some
+have, and its tooltip lists each region.
 
 Runs write **nothing** until "Save results" is pressed
 (`_save_result`). The filter histograms on both tabs are the reason:
@@ -103,7 +106,7 @@ from __future__ import annotations
 
 import copy
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 from typing import Callable, Optional
@@ -138,7 +141,7 @@ from qtpy.QtWidgets import (
 )
 
 from napari_gemscape2 import units
-from napari_gemscape2.batch import template_region_classes, write_batch_config
+from napari_gemscape2.batch import RegionResult, region_results, template_region_classes, write_batch_config
 from napari_gemscape2.results import (
     build_manifest,
     result_dir_for,
@@ -225,6 +228,9 @@ STATUS_COLORS = {
     Status.COMPLETE: QColor("#22c55e"),
     Status.SKIP: QColor("#5a5a5a"),
 }
+# A movie some of whose painted regions a batch has analyzed, and some not
+# (`ExperimentEntry.regions_analyzed`).
+PARTIAL_COLOR = QColor("#f97316")
 
 
 @dataclass
@@ -245,10 +251,59 @@ class ExperimentEntry:
     # True while its results were made with a mask other than the one
     # saved now (`results.mask_is_stale`) -- the glyph turns amber.
     mask_stale: bool = False
+    # What a batch from a template analyzed within regions has written for
+    # each region painted in this movie's mask (`batch.region_results`):
+    # those bundles are in the regions' own results folders, not in
+    # `result_dir`, so `status` knows nothing of them.
+    region_results: list[RegionResult] = field(default_factory=list)
 
     def refresh_mask_state(self) -> None:
         self.has_regions = has_mask(self.result_dir)
-        self.mask_stale = mask_is_stale(self.result_dir)
+        self.region_results = region_results(self.result_dir)
+        self.mask_stale = mask_is_stale(self.result_dir) or any(r.stale for r in self.region_results)
+
+    @property
+    def regions_analyzed(self) -> Optional[bool]:
+        """True when a batch has analyzed every region painted in the
+        mask, False when it has analyzed some of them, None when it has
+        analyzed none (or nothing is painted)."""
+        done = [r.analyzed for r in self.region_results]
+        return all(done) if any(done) else None
+
+    def dot_color(self) -> QColor:
+        """The row's status dot. A movie with a bundle of its own is
+        complete; one without, but with regions a batch has analyzed, is
+        complete when every painted region is, and partial otherwise."""
+        if self.status is Status.UNTOUCHED and self.regions_analyzed is not None:
+            return STATUS_COLORS[Status.COMPLETE] if self.regions_analyzed else PARTIAL_COLOR
+        return STATUS_COLORS[self.status]
+
+    def count_text(self) -> str:
+        """What follows the file name: the tracks saved, or how far a
+        batch within regions has got."""
+        if self.status is Status.COMPLETE:
+            return f"{self.n_tracks} tracks" if self.n_tracks is not None else ""
+        if self.status is Status.SKIP or self.regions_analyzed is None:
+            return ""
+        done = [r for r in self.region_results if r.analyzed]
+        if not self.regions_analyzed:
+            return f"{len(done)} of {len(self.region_results)} regions analyzed"
+        n_tracks = sum(r.n_tracks or 0 for r in done)
+        return f"{n_tracks} tracks in {len(done)} region{'s' if len(done) != 1 else ''}"
+
+    def region_lines(self) -> list[str]:
+        """One line per painted region for the row's tooltip, once a batch has analyzed any."""
+        if self.regions_analyzed is None:
+            return []
+
+        def line(r: RegionResult) -> str:
+            if not r.analyzed:
+                return f"{r.region}: not analyzed"
+            tracks = f"{r.n_tracks} tracks" if r.n_tracks is not None else "analyzed"
+            changed = ", repainted since" if r.stale else ""
+            return f"{r.region}: {tracks}{changed}  ({r.result_dir.parent.name}/{r.result_dir.name})"
+
+        return [line(r) for r in self.region_results]
 
 
 class ExperimentItem(QListWidgetItem):
@@ -258,14 +313,14 @@ class ExperimentItem(QListWidgetItem):
         self.setToolTip(str(entry.image_path))
 
     def data(self, role):
-        if role == Qt.ItemDataRole.ToolTipRole and self.entry.mask_stale:
-            return (
-                f"{self.entry.image_path}\nmask changed since the results were saved: "
-                "run it again (or batch it) to apply it"
-            )
-        if role == Qt.ItemDataRole.ToolTipRole and self.entry.has_regions:
-            return f"{self.entry.image_path}\nregions mask saved: runs are restricted to it"
-        return super().data(role)
+        if role != Qt.ItemDataRole.ToolTipRole:
+            return super().data(role)
+        lines = [str(self.entry.image_path)]
+        if self.entry.mask_stale:
+            lines.append("mask changed since the results were saved: run it again (or batch it) to apply it")
+        elif self.entry.has_regions:
+            lines.append("regions mask saved: runs are restricted to it")
+        return "\n".join(lines + self.entry.region_lines())
 
     def set_status(self, status: Status, **extra) -> None:
         self.entry.status = status
@@ -276,7 +331,12 @@ class ExperimentItem(QListWidgetItem):
 class ExperimentItemDelegate(QStyledItemDelegate):
     """Paints a status dot + filename (+ track count once known), and a
     mask glyph at the right edge for a movie with saved regions -- amber,
-    and hollow if the mask was erased, when its results are out of date."""
+    and hollow if the mask was erased, when its results are out of date.
+
+    The dot is green for a movie with a saved bundle. A movie a batch
+    analyzed within its regions has no bundle of its own
+    (`ExperimentEntry.region_results`): its dot is green once every
+    region painted on it is analyzed, and orange while only some are."""
 
     DOT_DIAMETER = 8
     PADDING = 8
@@ -305,7 +365,7 @@ class ExperimentItemDelegate(QStyledItemDelegate):
             self.DOT_DIAMETER,
         )
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(STATUS_COLORS[entry.status])
+        painter.setBrush(entry.dot_color())
         painter.drawEllipse(dot_rect)
 
         if entry.has_unsaved_session:
@@ -331,8 +391,8 @@ class ExperimentItemDelegate(QStyledItemDelegate):
             right += self.MASK_SIZE + self.PADDING
         text_rect = option.rect.adjusted(self.PADDING * 2 + self.DOT_DIAMETER, 0, -right, 0)
         label = entry.image_path.name
-        if entry.status is Status.COMPLETE and entry.n_tracks is not None:
-            label += f"   ({entry.n_tracks} tracks)"
+        if entry.count_text():
+            label += f"   ({entry.count_text()})"
         painter.setPen(text_color)
         # Plain drawText into a rect this narrow just hard-clips a long
         # filename mid-character with no visual cue there's more --
@@ -764,19 +824,22 @@ class ExperimentListWidget(QWidget):
         self.progress_label.setText(f"{self._batch_current}\n{self.progress_label.text()}")
 
     def _batch_item(self, index: int) -> Optional[ExperimentItem]:
-        """The row whose bundle the job writes. None for a run within a
-        region: its bundle is in the region's results folder, not the
-        row's, so the row stays as it is."""
+        """The row of the job's movie. A run within a region writes to the
+        region's results folder; the row is the one whose mask it read."""
         job = self._batch_plan.jobs[index]
+        row_dir = job.mask_dir or job.result_dir
         for item in self.list_view.items():
-            if item.entry.result_dir == job.result_dir:
+            if item.entry.result_dir == row_dir:
                 return item
         return None
 
     def _on_batch_bundle_written(self, index: int, n_tracks: int) -> None:
         item = self._batch_item(index)
         if item is not None:
-            item.set_status(Status.COMPLETE, n_tracks=n_tracks)
+            if self._batch_plan.jobs[index].region is None:
+                item.set_status(Status.COMPLETE, n_tracks=n_tracks)
+            # A run within a region leaves the row's own bundle alone: its
+            # dot follows the regions analyzed so far (`region_results`).
             item.entry.refresh_mask_state()
             self.list_view.viewport().update()
 

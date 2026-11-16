@@ -14,6 +14,7 @@ from napari_gemscape2.batch import (
     detect_track_is_current,
     movie_mask,
     region_folders,
+    region_results,
     region_results_root,
     template_region_classes,
     write_batch_config,
@@ -314,3 +315,89 @@ def test_diffusion_alone_keeps_to_the_named_regions(folder, tmp_path):
     assert table["region_class"].unique().to_list() == ["axon"]
     with pytest.raises(ValueError, match='"dendrite"'):
         analyze_bundle(result_dir, DiffusionSettings(region_classes=["dendrite"]))
+
+
+def _region_bundle(results, name: str, region: str, n_tracks: int = 5) -> None:
+    """A bundle as a batch within `region` leaves it for the movie `name`, made with its mask as painted now."""
+    table = pl.DataFrame({"x": [1.0], "y": [1.0]})
+    manifest = build_manifest(
+        result_id=name, source_image_path=f"{name}.tif", params={"n_tracks": n_tracks, "region_classes": [region]}
+    )
+    write_result(
+        region_results_root(results, region) / name, table, table, manifest,
+        *keep_classes(*load_mask(results / name), [region]),
+    )
+
+
+def test_region_results_follow_the_regions_painted(tmp_path):
+    results = tmp_path / "results"
+    assert region_results(results / "m") == []
+    save_mask(results / "m", *_two_halves())
+    assert [(r.region, r.analyzed) for r in region_results(results / "m")] == [("cell body", False), ("axon", False)]
+
+    _region_bundle(results, "m", "axon", n_tracks=7)
+    cell, axon = region_results(results / "m")
+    assert not cell.analyzed and axon.analyzed and axon.n_tracks == 7 and not axon.stale
+    assert axon.result_dir == results / "axon" / "m"
+
+    # Repainting the axon makes its results out of date; the cell body's are none of its business.
+    labels, regions = load_mask(results / "m")
+    labels[:, -4:] = 0
+    save_mask(results / "m", labels, regions)
+    assert region_results(results / "m")[1].stale
+
+
+@needs_qt
+def test_a_row_is_green_once_every_painted_region_is_analyzed_and_orange_until_then(qtbot, tmp_path):
+    from napari.components import ViewerModel
+
+    from napari_gemscape2.widgets.experiment_list import (
+        PARTIAL_COLOR, STATUS_COLORS, ExperimentListWidget, Status,
+    )
+
+    results = tmp_path / "results"
+    for name in ("all", "some", "none", "own", "bare"):
+        tifffile.imwrite(tmp_path / f"{name}.tif", np.zeros((3, H, W), np.uint16), photometric="minisblack")
+    for name in ("all", "some", "none", "own"):
+        save_mask(results / name, *_two_halves())
+    for name, region in (("all", "cell body"), ("all", "axon"), ("some", "cell body")):
+        _region_bundle(results, name, region, n_tracks=4)
+    # A bundle of its own, over its whole mask: complete whatever the region folders hold.
+    table = pl.DataFrame({"x": [1.0], "y": [1.0]})
+    write_result(
+        results / "own", table, table,
+        build_manifest(result_id="own", source_image_path="own.tif", params={"n_tracks": 9}),
+        *load_mask(results / "own"),
+    )
+
+    widget = ExperimentListWidget(ViewerModel())
+    qtbot.addWidget(widget)
+    widget.list_view.load_folder(tmp_path)
+    rows = {item.entry.image_path.stem: item for item in widget.list_view.items()}
+    green, gray = STATUS_COLORS[Status.COMPLETE], STATUS_COLORS[Status.UNTOUCHED]
+    colors = {name: item.entry.dot_color() for name, item in rows.items()}
+    assert colors == dict(all=green, some=PARTIAL_COLOR, none=gray, own=green, bare=gray)
+    assert rows["all"].entry.count_text() == "8 tracks in 2 regions"
+    assert rows["some"].entry.count_text() == "1 of 2 regions analyzed"
+    assert rows["own"].entry.count_text() == "9 tracks" and rows["none"].entry.count_text() == ""
+    from qtpy.QtCore import Qt
+
+    tooltip = rows["some"].data(Qt.ItemDataRole.ToolTipRole)
+    assert "cell body: 4 tracks" in tooltip and "axon: not analyzed" in tooltip
+
+    # The batch finishing the other region turns the row green, with no bundle of its own to mark.
+    from napari_gemscape2.widgets.batch_dialog import BatchJob, BatchPlan
+
+    _region_bundle(results, "some", "axon", n_tracks=6)
+    job = BatchJob(tmp_path / "some.tif", results / "axon" / "some", "axon", results / "some")
+    widget._batch_plan = BatchPlan(results / "own", results, [job], True, True, False)
+    widget._on_batch_bundle_written(0, 6)
+    assert rows["some"].entry.dot_color() == green and rows["some"].entry.status is Status.UNTOUCHED
+    assert rows["some"].entry.count_text() == "10 tracks in 2 regions"
+    # Painting a third region leaves it partial again.
+    labels, regions = load_mask(results / "all")
+    labels[:4, :4] = 3
+    regions.table[3] = Region("nucleus")
+    save_mask(results / "all", labels, regions)
+    rows["all"].entry.refresh_mask_state()
+    assert rows["all"].entry.dot_color() == PARTIAL_COLOR
