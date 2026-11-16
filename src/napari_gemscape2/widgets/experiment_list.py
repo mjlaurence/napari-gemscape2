@@ -75,7 +75,9 @@ saved (`ExperimentEntry.mask_stale`) -- those are the movies to re-run.
 A template analyzed within regions narrows that: only movies with a
 region of each of its region names are run, within those regions alone
 (`batch.movie_mask`), and movies already analyzed with the template's
-settings are left alone (see `widgets/batch_dialog.py`).
+settings are left alone (see `widgets/batch_dialog.py`). Those runs
+write to a results folder per region (`results/<region>/<movie>/`), not
+to the rows' own bundles, so the rows keep their status.
 
 Runs write **nothing** until "Save results" is pressed
 (`_save_result`). The filter histograms on both tabs are the reason:
@@ -136,7 +138,7 @@ from qtpy.QtWidgets import (
 )
 
 from napari_gemscape2 import units
-from napari_gemscape2.batch import write_batch_config
+from napari_gemscape2.batch import template_region_classes, write_batch_config
 from napari_gemscape2.results import (
     build_manifest,
     result_dir_for,
@@ -675,10 +677,14 @@ class ExperimentListWidget(QWidget):
         # still have an edit waiting on `_mask_save`.
         self._autosave_regions(item)
         template = item.entry.result_dir
+        # A template analyzed within regions is run again with the others:
+        # each region's results go into that region's own folder, and the
+        # template's are not there yet (see `widgets/batch_dialog.py`).
+        with_template = bool(template_region_classes(template))
         entries = [
             (other.entry.image_path, other.entry.result_dir, other.entry.status is Status.SKIP)
             for other in self.list_view.items()
-            if other is not item
+            if other is not item or with_template
         ]
         try:
             dialog = BatchDialog(template, self.list_view.results_root, entries, parent=self)
@@ -693,17 +699,28 @@ class ExperimentListWidget(QWidget):
         if not plan.jobs:
             return
         self._batch_log = []
-        if plan.write_config:
-            config_path = batch_config_path(plan.results_root, plan.template)
+        # One results folder per region of a template analyzed within
+        # regions (`batch.region_results_root`), else the usual one; each
+        # gets its own config, so `gemscape2` re-runs (and pools) it alone.
+        by_root: dict[tuple[Path, Optional[str]], list] = {}
+        for job in plan.jobs:
+            by_root.setdefault((job.result_dir.parent, job.region), []).append(job)
+        for (root, region), jobs in by_root.items():
+            if region:
+                self._batch_log.append(f"results within {region!r}: {root}")
+            if not plan.write_config:
+                continue
             try:
-                plan.results_root.mkdir(parents=True, exist_ok=True)
+                root.mkdir(parents=True, exist_ok=True)
+                config_path = batch_config_path(root, plan.template)
                 write_batch_config(
                     config_path,
-                    results_root=plan.results_root,
+                    results_root=root,
                     template=plan.template,
-                    inputs=[(job.image_path, job.result_dir.name) for job in plan.jobs],
+                    inputs=[(job.image_path, job.result_dir.name) for job in jobs],
                     diffusion=plan.diffusion,
-                    region_classes=plan.region_classes,
+                    region_classes=[region] if region else None,
+                    mask_root=plan.results_root if region else None,
                 )
                 self._batch_log.append(f"config: {config_path}")
             except Exception as exc:
@@ -747,6 +764,9 @@ class ExperimentListWidget(QWidget):
         self.progress_label.setText(f"{self._batch_current}\n{self.progress_label.text()}")
 
     def _batch_item(self, index: int) -> Optional[ExperimentItem]:
+        """The row whose bundle the job writes. None for a run within a
+        region: its bundle is in the region's results folder, not the
+        row's, so the row stays as it is."""
         job = self._batch_plan.jobs[index]
         for item in self.list_view.items():
             if item.entry.result_dir == job.result_dir:
@@ -761,7 +781,7 @@ class ExperimentListWidget(QWidget):
             self.list_view.viewport().update()
 
     def _on_batch_job_finished(self, index: int, ok: bool, message: str) -> None:
-        name = self._batch_plan.jobs[index].image_path.name
+        name = self._batch_plan.jobs[index].label
         mark = "✓" if ok else "✗"
         self._batch_log.append(f"{mark} {name}: {message}")
 
@@ -770,10 +790,12 @@ class ExperimentListWidget(QWidget):
         n_ok = sum(line.startswith("✓") for line in self._batch_log)
         n_failed = sum(line.startswith("✗") for line in self._batch_log)
         self._end_batch()
+        # A movie run within several regions is several runs.
+        what = "movies" if len({job.image_path for job in plan.jobs}) == len(plan.jobs) else "runs"
         headline = (
-            f"Batch finished: {n_ok} of {len(plan.jobs)} movies done"
+            f"Batch finished: {n_ok} of {len(plan.jobs)} {what} done"
             if completed
-            else f"Batch cancelled: {n_ok} of {len(plan.jobs)} movies done"
+            else f"Batch cancelled: {n_ok} of {len(plan.jobs)} {what} done"
         )
         if n_failed:
             headline += f", {n_failed} failed"

@@ -75,6 +75,14 @@ def _region_classes(cfg: dict) -> Optional[list[str]]:
     return names or None
 
 
+def _mask_root(cfg: dict, base: Path, results_root: Path) -> Path:
+    """The results folder the movies' painted masks are read from
+    (`<mask_root>/<result_id>/`): `results_root` unless the config names
+    another -- a batch within one region writes to that region's own
+    folder, and the masks stay where the widget saved them."""
+    return _resolve(base, cfg["mask_root"]) if cfg.get("mask_root") is not None else results_root
+
+
 def _result_dir(entry: dict, results_root: Path) -> Path:
     return results_root / entry.get("result_id", Path(entry["path"]).stem)
 
@@ -95,6 +103,10 @@ def detect_track(
         # only. A movie whose saved mask has none is skipped (and the
         # command exits with an error once the rest are done).
         region_classes = ["cell body"]
+        # Optional: the results folder the movies' masks are read from,
+        # when it is not results_root ("Batch from this movie…" writes a
+        # region's bundles to results/<region>/, and sets this to results).
+        mask_root = "results"
 
         [params]
         sigma = 1.3      # PSF width, px (required unless the template has it)
@@ -137,6 +149,7 @@ def detect_track(
 
     packages = package_provenance(spotsolve, napari_gemscape2)
     region_classes = _region_classes(cfg)
+    mask_root = _mask_root(cfg, base, results_root)
     if region_classes:
         typer.echo(f"within the regions named {quoted(region_classes)} only")
 
@@ -147,14 +160,15 @@ def detect_track(
 
         typer.echo(f"[{result_id}] {image_path}")
         result_dir = results_root / result_id
+        mask_dir = mask_root / result_id
         if region_classes:
             try:
-                movie_mask(result_dir, region_classes)
+                movie_mask(mask_dir, region_classes)
             except ValueError as exc:
                 typer.echo(f"  ! skipped: {exc}")
                 failed += 1
                 continue
-        elif has_mask(result_dir):
+        elif has_mask(mask_dir):
             typer.echo("  restricted to its saved regions mask")
         manifest_extra = detect_track_bundle(
             image_path,
@@ -165,6 +179,7 @@ def detect_track(
             dt_s=entry.get("dt_s"),
             exposure_s=entry.get("exposure_s"),
             region_classes=region_classes,
+            mask_dir=mask_dir,
         )
         # The two numbers every physical column in this bundle was
         # computed with, and where they came from -- the headless

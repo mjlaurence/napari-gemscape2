@@ -13,8 +13,12 @@ the whole field leaves them at that: a movie with a painted mask is
 restricted to it, one without is analyzed whole. A template analyzed
 within regions ("restrict to regions" on, so its bundle has
 `regions.json`) asks more: `template_region_classes` are its regions'
-names, only a movie whose own mask has a region of each name can be
-run, and it is run within those regions alone.
+names, and each is run on its own. Only a movie whose own mask has a
+region of that name can be run for it, within that region alone, and
+the bundle goes into a results folder named after the region
+(`region_results_root`: `results/cell body/<movie>/`), so every
+region's results sit together. The movie's mask is still read from its
+usual result folder (`mask_dir`), where the widget saves it.
 
 `detect_track_is_current` (and `diffusion_batch.analysis_is_current`) say
 whether a movie's saved results are already what a step would write, so
@@ -25,6 +29,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import threading
 from dataclasses import asdict
 from pathlib import Path
@@ -58,6 +63,38 @@ def template_region_classes(template: str | Path) -> Optional[list[str]]:
     """The names of the regions the template's results were made within,
     or None for a template analyzed over the whole field."""
     return result_class_names(template) or None
+
+
+# What a folder name can't hold on one platform or another.
+_UNSAFE_IN_FOLDER_NAME = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+
+
+def region_folder_name(region: str) -> str:
+    """The folder a region's results go in: its name, with what no
+    folder name can hold replaced ("soma/proximal" -> "soma_proximal")."""
+    name = _UNSAFE_IN_FOLDER_NAME.sub("_", region).strip().rstrip(".")
+    return name or "region"
+
+
+def region_results_root(results_root: str | Path, region: str) -> Path:
+    """Where a batch within the regions named `region` writes its
+    bundles: `<results_root>/<region>/`, a results folder of its own (one
+    bundle per movie, named as usual)."""
+    return Path(results_root) / region_folder_name(region)
+
+
+def region_folders(region_classes: Sequence[str]) -> dict[str, str]:
+    """`{region name: folder name}`; raises ValueError when two names
+    would share a folder."""
+    folders: dict[str, str] = {}
+    for region in region_classes:
+        folder = region_folder_name(region)
+        # Compared as a case-insensitive file system would.
+        clash = next((other for other, taken in folders.items() if taken.casefold() == folder.casefold()), None)
+        if clash is not None:
+            raise ValueError(f"the regions {quoted([clash, region])} would share the results folder {folder!r}")
+        folders[region] = folder
+    return folders
 
 
 def quoted(names: Iterable[str]) -> str:
@@ -106,6 +143,7 @@ def detect_track_bundle(
     progress_callback: Optional[ProgressCallback] = None,
     cancel_event: Optional[threading.Event] = None,
     region_classes: Optional[Sequence[str]] = None,
+    mask_dir: Optional[Path] = None,
 ) -> dict:
     """Detect+track one movie and write its bundle to `result_dir`.
     Returns the manifest's `params` (units, their sources, counts).
@@ -115,8 +153,11 @@ def detect_track_bundle(
     bundle as the results' mask; without one the whole field is analyzed.
     With `region_classes` the run is restricted to the mask's regions of
     those names alone (`movie_mask`, which raises ValueError when the
-    movie has none), and the manifest records them."""
-    labels, regions = movie_mask(result_dir, region_classes)
+    movie has none), and the manifest records them. `mask_dir` is where
+    the movie's mask is read from when that is not `result_dir`: a
+    bundle written to a region's own results folder
+    (`region_results_root`)."""
+    labels, regions = movie_mask(mask_dir or result_dir, region_classes)
     points_df, tracks_df, manifest_extra = run_detect_track(
         image_path,
         params,
@@ -159,12 +200,13 @@ def detect_track_is_current(
     result_dir: str | Path,
     params: DetectTrackParams,
     region_classes: Optional[Sequence[str]] = None,
+    mask_dir: Optional[Path] = None,
 ) -> bool:
     """Whether the bundle in `result_dir` already holds what
     `detect_track_bundle` would write with `params` (a template's): tracks
     made with the same settings, over the whole movie, within the mask
-    this run would use (`movie_mask`). The package versions are not
-    compared, nor is the movie file itself."""
+    this run would use (`movie_mask`, read from `mask_dir` when given).
+    The package versions are not compared, nor is the movie file itself."""
     result_dir = Path(result_dir)
     if not has_result(result_dir) or not (result_dir / TRACKS_FILENAME).exists():
         return False
@@ -179,18 +221,30 @@ def detect_track_is_current(
             return False
         if saved.get("channel", 0) != 0 or saved.get("z_index", 0) != 0:
             return False
-        return same_mask(movie_mask(result_dir, region_classes), load_regions(result_dir))
+        return not mask_changed(result_dir, region_classes, mask_dir)
     except (OSError, TypeError, ValueError, KeyError):
         # Unreadable, or a movie this run could not use: not current.
         return False
 
 
-def _relative(path: Path, base: Path) -> str:
-    """`path` relative to `base` when it is inside `base`'s parent -- the
-    usual `<data>/results/` layout -- so the config moves with the data;
-    absolute otherwise."""
+def mask_changed(
+    result_dir: str | Path,
+    region_classes: Optional[Sequence[str]] = None,
+    mask_dir: Optional[Path] = None,
+) -> bool:
+    """Whether the mask a run would use now (`movie_mask`) differs from
+    the one the results in `result_dir` were made with. Raises
+    ValueError for a movie that can't be run within `region_classes`."""
+    return not same_mask(movie_mask(mask_dir or result_dir, region_classes), load_regions(result_dir))
+
+
+def _relative(path: Path, base: Path, anchor: Optional[Path] = None) -> str:
+    """`path` relative to `base` when it is inside `anchor` -- by default
+    `base`'s parent, the data folder of the usual `<data>/results/`
+    layout -- so the config moves with the data; absolute otherwise."""
     path, base = Path(path).resolve(), Path(base).resolve()
-    if path.is_relative_to(base.parent):
+    anchor = base.parent if anchor is None else Path(anchor).resolve()
+    if path.is_relative_to(anchor):
         return os.path.relpath(path, base)
     return str(path)
 
@@ -203,13 +257,18 @@ def write_batch_config(
     inputs: Iterable[tuple[Path, str]],
     diffusion: bool,
     region_classes: Optional[Sequence[str]] = None,
+    mask_root: Optional[Path] = None,
 ) -> None:
     """Write the TOML config `gemscape2 detect-track`/`diffusion` read
     for this batch: `template` supplies the settings, `inputs` are
     `(image_path, result_id)` pairs, `region_classes` the region names
-    each movie is run within (a template analyzed within regions). Paths
+    each movie is run within (a template analyzed within regions), and
+    `mask_root` the results folder the movies' masks are read from when
+    that is not `results_root` (a region's own results folder). Paths
     are relative to the config's own folder."""
     base = config_path.parent
+    # The data folder: the parent of the results folder the masks are in.
+    anchor = Path(mask_root if mask_root is not None else base).resolve().parent
 
     def s(value: str) -> str:
         # A JSON string is a valid TOML basic string.
@@ -223,8 +282,8 @@ def write_batch_config(
     if diffusion:
         lines.append("#   gemscape2 diffusion <this file>")
     lines += [
-        f"results_root = {s(_relative(results_root, base))}",
-        f"template = {s(_relative(template, base))}",
+        f"results_root = {s(_relative(results_root, base, anchor))}",
+        f"template = {s(_relative(template, base, anchor))}",
     ]
     if region_classes:
         lines += [
@@ -232,11 +291,16 @@ def write_batch_config(
             "# needs one of each painted in its mask.",
             f"region_classes = [{', '.join(s(name) for name in region_classes)}]",
         ]
+    if mask_root is not None:
+        lines += [
+            "# Where each movie's painted mask is read from (<mask_root>/<result_id>/).",
+            f"mask_root = {s(_relative(mask_root, base, anchor))}",
+        ]
     for image_path, result_id in inputs:
         lines += [
             "",
             "[[inputs]]",
-            f"path = {s(_relative(image_path, base))}",
+            f"path = {s(_relative(image_path, base, anchor))}",
             f"result_id = {s(result_id)}",
         ]
     config_path.write_text("\n".join(lines) + "\n", encoding="utf-8")

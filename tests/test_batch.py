@@ -13,6 +13,8 @@ from napari_gemscape2.batch import (
     detect_track_bundle,
     detect_track_is_current,
     movie_mask,
+    region_folders,
+    region_results_root,
     template_region_classes,
     write_batch_config,
 )
@@ -102,33 +104,32 @@ def test_results_made_within_named_regions_stay_current_beside_other_regions(tmp
     assert mask_is_stale(tmp_path)
 
 
-def test_the_config_records_the_region_names(tmp_path):
-    config = tmp_path / "results" / "batch.toml"
-    config.parent.mkdir()
-    write_batch_config(
-        config, results_root=config.parent, template=config.parent / "a", inputs=[(tmp_path / "b.tif", "b")],
-        diffusion=True, region_classes=["cell body"],
-    )
-    import tomllib
-
-    assert tomllib.loads(config.read_text(encoding="utf-8"))["region_classes"] == ["cell body"]
+def test_a_regions_results_folder_is_named_after_it(tmp_path):
+    assert region_results_root(tmp_path, "cell body") == tmp_path / "cell body"
+    # What no folder name can hold is replaced.
+    assert region_results_root(tmp_path, "soma/proximal: 1") == tmp_path / "soma_proximal_ 1"
+    assert region_folders(["cell body", "axon"]) == {"cell body": "cell body", "axon": "axon"}
+    with pytest.raises(ValueError, match="share the results folder"):
+        region_folders(["Cell Body", "cell body"])
 
 
 @pytest.fixture(scope="module")
 def folder(tmp_path_factory):
-    """A template analyzed within its "cell body", and three more movies: one with a cell body and an axon
-    painted, one with other regions, one with no mask."""
+    """A template analyzed within its "cell body" and its "axon", and three more movies: one with both painted,
+    one with an axon and a "soma", one with no mask."""
     root = tmp_path_factory.mktemp("batch")
     results = root / "results"
-    for seed, name in enumerate(("template", "both", "other", "bare")):
+    for seed, name in enumerate(NAMES):
         _movie(root / f"{name}.ome.tif", seed)
-    labels, regions = _two_halves()
-    save_mask(results / "template", *keep_classes(labels, regions, ["cell body"]))
-    save_mask(results / "both", labels, regions)
+    save_mask(results / "template", *_two_halves())
+    save_mask(results / "both", *_two_halves())
     save_mask(results / "other", *_two_halves(left="soma"))
     detect_track_bundle(root / "template.ome.tif", results / "template", PARAMS, packages={})
     analyze_bundle(results / "template", DiffusionSettings())
     return root
+
+
+NAMES = ("template", "both", "other", "bare")
 
 
 def _run(plan):
@@ -142,107 +143,162 @@ def _run(plan):
 
 
 def _dialog(qtbot, folder):
+    """The dialog as the experiment list opens it for a template with regions: every movie, the template too."""
     from napari_gemscape2.widgets.batch_dialog import BatchDialog
 
     results = folder / "results"
-    entries = [(folder / f"{name}.ome.tif", results / name, False) for name in ("both", "other", "bare")]
+    entries = [(folder / f"{name}.ome.tif", results / name, False) for name in NAMES]
     dialog = BatchDialog(results / "template", results, entries)
     qtbot.addWidget(dialog)
     return dialog
 
 
+def _rows(dialog):
+    from qtpy.QtCore import Qt
+
+    return {item.data(Qt.ItemDataRole.UserRole).image_path.name.split(".")[0]: item for item in dialog._items()}
+
+
+def _enabled(item) -> bool:
+    from qtpy.QtCore import Qt
+
+    return bool(item.flags() & Qt.ItemFlag.ItemIsEnabled)
+
+
 @needs_qt
-def test_a_batch_runs_only_movies_with_the_templates_region_and_only_within_it(qtbot, folder):
+def test_a_batch_runs_each_region_into_its_own_results_folder(qtbot, folder):
     from qtpy.QtCore import Qt
 
     results = folder / "results"
-    assert template_region_classes(results / "template") == ["cell body"]
+    assert template_region_classes(results / "template") == ["cell body", "axon"]
 
     dialog = _dialog(qtbot, folder)
-    rows = {item.data(Qt.ItemDataRole.UserRole).image_path.name: item for item in dialog._items()}
-    enabled = {name: bool(item.flags() & Qt.ItemFlag.ItemIsEnabled) for name, item in rows.items()}
-    assert enabled == {"both.ome.tif": True, "other.ome.tif": False, "bare.ome.tif": False}
-    assert 'no "cell body" region painted' in rows["other.ome.tif"].text()
-    assert 'no "cell body" region painted' in rows["bare.ome.tif"].text()
-    dialog._check_all(True)
+    rows = _rows(dialog)
+    assert {name: _enabled(item) for name, item in rows.items()} == dict(template=True, both=True, other=True, bare=False)
+    assert "cell body: not painted" in rows["other"].text() and "axon: to run" in rows["other"].text()
+    assert "cell body: not painted" in rows["bare"].text() and "axon: not painted" in rows["bare"].text()
+    # Nothing is in the region folders yet, so every movie that can be run is ticked -- the template too.
+    assert all(item.checkState() == Qt.CheckState.Checked for name, item in rows.items() if name != "bare")
     plan = dialog.plan()
-    assert [job.result_dir.name for job in plan.jobs] == ["both"] and plan.region_classes == ["cell body"]
+    jobs = {(job.image_path.name.split(".")[0], job.region): job for job in plan.jobs}
+    assert set(jobs) == {
+        ("template", "cell body"), ("template", "axon"), ("both", "cell body"), ("both", "axon"), ("other", "axon"),
+    }
+    for (name, region), job in jobs.items():
+        assert job.result_dir == results / region / name and job.mask_dir == results / name
 
     finished = _run(plan)
-    assert finished[0][0], finished
-    points, tracks, manifest, labels, regions = load_result(results / "both")
-    # Detected, tracked and analyzed within the cell body alone, though the axon is painted too.
-    assert points.height and points["region_class"].unique().to_list() == ["cell body"]
-    assert tracks.height and (tracks["x"] < W / 2).all()
-    assert regions.class_names() == ["cell body"] and manifest["params"]["region_classes"] == ["cell body"]
+    assert all(ok for ok, _message in finished.values()), finished
+    for region, side in (("cell body", lambda x: x < W / 2), ("axon", lambda x: x >= W / 2)):
+        points, tracks, manifest, _labels, regions = load_result(results / region / "both")
+        # Detected, tracked and analyzed within that region alone.
+        assert points.height and points["region_class"].unique().to_list() == [region]
+        assert tracks.height and side(tracks["x"]).all()
+        assert regions.class_names() == [region] and manifest["params"]["region_classes"] == [region]
+        assert load_diffusion_summary(results / region / "both")["region_classes"] == [region]
+    assert (results / "axon" / "other" / "manifest.json").exists()
+    assert (results / "cell body" / "template" / "diffusion_summary.json").exists()
+    # Not where the movie has no such region, and nothing in the rows' own folders.
+    assert not (results / "cell body" / "other").exists() and not (results / "axon" / "bare").exists()
+    assert not (results / "both" / "manifest.json").exists()
     assert load_mask(results / "both")[1].class_names() == ["cell body", "axon"]
-    assert not mask_is_stale(results / "both")
-    summary = load_diffusion_summary(results / "both")
-    assert summary["region_classes"] == ["cell body"]
 
     # A movie without the region fails rather than being run over the whole field.
     from napari_gemscape2.widgets.batch_dialog import BatchJob, BatchPlan
 
     forced = BatchPlan(
-        results / "template", results, [BatchJob(folder / "bare.ome.tif", results / "bare")],
-        detect_track=True, diffusion=True, write_config=False, region_classes=["cell body"],
+        results / "template", results,
+        [BatchJob(folder / "bare.ome.tif", results / "axon" / "bare", "axon", results / "bare")],
+        detect_track=True, diffusion=True, write_config=False,
     )
     ok, message = _run(forced)[0]
     assert not ok and "no regions mask" in message
-    assert not (results / "bare" / "manifest.json").exists()
+    assert not (results / "axon" / "bare").exists()
 
 
 @needs_qt
 def test_a_second_batch_leaves_up_to_date_movies_alone(qtbot, folder):
-    from qtpy.QtCore import Qt
-
     from napari_gemscape2.widgets.batch_dialog import BatchJob, BatchPlan
 
     results = folder / "results"
-    both = results / "both"
-    if not (both / "manifest.json").exists():
+    mask_dir, out = results / "both", results / "axon" / "both"
+    if not (out / "manifest.json").exists():
         pytest.skip("needs the batch of the test above")
     template_params = DetectTrackParams(**detect_track_params_from_manifest(load_manifest(results / "template")))
     settings = DiffusionSettings(
-        **{**settings_from_summary(load_diffusion_summary(results / "template")), "region_classes": ["cell body"]}
+        **{**settings_from_summary(load_diffusion_summary(results / "template")), "region_classes": ["axon"]}
     )
-    assert detect_track_is_current(both, template_params, ["cell body"])
-    assert analysis_is_current(both, settings)
-    # Not what a run over its whole mask, or with other settings, would write.
-    assert not detect_track_is_current(both, template_params)
-    assert not detect_track_is_current(both, DetectTrackParams(**{**template_params.__dict__, "sigma": 1.5}), ["cell body"])
-    assert not analysis_is_current(both, DiffusionSettings(**{**settings.__dict__, "min_frames": 5}))
+    assert detect_track_is_current(out, template_params, ["axon"], mask_dir)
+    assert analysis_is_current(out, settings)
+    # Not what a run within another region, or with other settings, would write.
+    assert not detect_track_is_current(out, template_params, ["cell body"], mask_dir)
+    assert not detect_track_is_current(out, DetectTrackParams(**{**template_params.__dict__, "sigma": 1.5}), ["axon"], mask_dir)
+    assert not analysis_is_current(out, DiffusionSettings(**{**settings.__dict__, "min_frames": 5}))
 
     dialog = _dialog(qtbot, folder)
-    row = next(i for i in dialog._items() if i.data(Qt.ItemDataRole.UserRole).result_dir == both)
-    assert "up to date" in row.text() and not row.flags() & Qt.ItemFlag.ItemIsEnabled
+    rows = _rows(dialog)
+    assert rows["both"].text().count("up to date") == 2 and not _enabled(rows["both"])
     dialog._check_all(True)
     assert dialog.jobs() == []
-    # Unticking the skip makes it runnable again.
+    # Unticking the skip makes them runnable again.
     dialog.skip_check.setChecked(False)
-    assert row.flags() & Qt.ItemFlag.ItemIsEnabled
+    assert _enabled(rows["both"])
 
     def written():
-        return {p.name: p.stat().st_mtime_ns for p in both.iterdir()}
+        return {p.name: p.stat().st_mtime_ns for p in out.iterdir()}
 
     before = written()
     plan = BatchPlan(
-        results / "template", results, [BatchJob(folder / "both.ome.tif", both)],
-        detect_track=True, diffusion=True, write_config=False, region_classes=["cell body"],
+        results / "template", results, [BatchJob(folder / "both.ome.tif", out, "axon", mask_dir)],
+        detect_track=True, diffusion=True, write_config=False,
     )
     ok, message = _run(plan)[0]
     assert ok and "detect+track up to date" in message and "diffusion analysis up to date" in message
     assert written() == before
 
-    # Repainting its cell body makes the tracks, and so the analysis, out of date.
-    labels, regions = load_mask(both)
-    labels[:, : W // 4] = 0
-    save_mask(both, labels, regions)
-    assert not detect_track_is_current(both, template_params, ["cell body"])
+    # Repainting its axon makes that region's tracks, and so their analysis, out of date -- not the cell body's.
+    labels, regions = load_mask(mask_dir)
+    labels[:, -W // 4 :] = 0
+    save_mask(mask_dir, labels, regions)
+    assert not detect_track_is_current(out, template_params, ["axon"], mask_dir)
+    assert detect_track_is_current(results / "cell body" / "both", template_params, ["cell body"], mask_dir)
+    rows = _rows(_dialog(qtbot, folder))
+    assert "axon: mask changed since results" in rows["both"].text() and "cell body: up to date" in rows["both"].text()
     ok, message = _run(plan)[0]
     assert ok and "up to date" not in message
-    assert np.array_equal(load_regions(both)[0] == 1, labels == 1)
-    assert json.loads((both / "diffusion_summary.json").read_text(encoding="utf-8"))["region_classes"] == ["cell body"]
+    assert np.array_equal(load_regions(out)[0] == 2, labels == 2)
+    assert json.loads((out / "diffusion_summary.json").read_text(encoding="utf-8"))["region_classes"] == ["axon"]
+
+
+def test_a_regions_config_reruns_it_headless(folder, tmp_path):
+    """The config written into a region's results folder: masks from the usual one, bundles into the region's."""
+    import tomllib
+
+    from typer.testing import CliRunner
+
+    from napari_gemscape2.cli import app
+
+    results = folder / "results"
+    out_root = region_results_root(results, "axon again")
+    out_root.mkdir()
+    config = out_root / "batch_template.toml"
+    write_batch_config(
+        config, results_root=out_root, template=results / "template",
+        inputs=[(folder / "other.ome.tif", "other"), (folder / "bare.ome.tif", "bare")],
+        diffusion=True, region_classes=["axon"], mask_root=results,
+    )
+    cfg = tomllib.loads(config.read_text(encoding="utf-8"))
+    # Relative to the config, so the data folder can move.
+    assert cfg["results_root"] == "." and cfg["mask_root"] == ".." and cfg["template"] == "../template"
+    assert cfg["region_classes"] == ["axon"] and cfg["inputs"][0]["path"] == "../../other.ome.tif"
+
+    result = CliRunner().invoke(app, ["detect-track", str(config)])
+    # "bare" has no mask: skipped, and reported by the exit code.
+    assert result.exit_code == 1 and "skipped: no regions mask" in result.output
+    points, _tracks, manifest, _labels, regions = load_result(out_root / "other")
+    assert points["region_class"].unique().to_list() == ["axon"] and regions.class_names() == ["axon"]
+    assert manifest["params"]["region_classes"] == ["axon"]
+    assert not (out_root / "bare").exists()
 
 
 def test_diffusion_alone_keeps_to_the_named_regions(folder, tmp_path):

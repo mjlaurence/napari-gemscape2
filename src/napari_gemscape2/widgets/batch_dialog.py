@@ -17,10 +17,16 @@ widget, see `results.save_mask`) is restricted to it, and one without
 is analyzed over the whole field -- the movie list marks which is which.
 
 A template analyzed within regions ("restrict to regions" on) asks more
-of the others (`batch.template_region_classes`, `batch.movie_mask`):
-only a movie whose own mask has a region of each of the template's
-region names can be run, and it is run within those regions alone. The
-rest are listed, greyed out, with what they lack.
+of the others (`batch.template_region_classes`, `batch.movie_mask`).
+Each of its region names is run on its own: a movie is run for a region
+only if its own mask has a region of that name, within that region
+alone, and the bundle goes into a results folder named after the region
+(`batch.region_results_root`: `results/cell body/<movie>/`), so a
+movie with two of the template's regions gets two bundles. The movie's
+mask is still read from its usual result folder. The template's own
+movie is listed too, since its region folders need it like any other.
+Movies with none of the regions are listed, greyed out, with what they
+lack.
 
 Movies with no results, and those whose mask changed since their results
 were saved (`results.mask_is_stale`), are ticked to start with. A movie
@@ -53,7 +59,13 @@ from qtpy.QtWidgets import (
     QVBoxLayout,
 )
 
-from napari_gemscape2.batch import detect_track_is_current, missing_classes, quoted, template_region_classes
+from napari_gemscape2.batch import (
+    detect_track_is_current,
+    mask_changed,
+    quoted,
+    region_folders,
+    template_region_classes,
+)
 from napari_gemscape2.pipeline import (
     SWITCH_COST,
     DetectTrackParams,
@@ -68,14 +80,27 @@ from napari_gemscape2.results import (
     load_diffusion_summary,
     load_manifest,
     package_provenance,
-    result_class_names,
 )
 
 
 @dataclass
 class BatchJob:
     image_path: Path
+    # Where the bundle is written.
     result_dir: Path
+    # The template's region this run is within, None for a template
+    # analyzed over the whole field. The bundle is then in the region's
+    # own results folder, and the movie's mask in `mask_dir`.
+    region: Optional[str] = None
+    mask_dir: Optional[Path] = None
+
+    @property
+    def region_classes(self) -> Optional[list[str]]:
+        return [self.region] if self.region else None
+
+    @property
+    def label(self) -> str:
+        return f"{self.image_path.name} [{self.region}]" if self.region else self.image_path.name
 
 
 @dataclass
@@ -90,27 +115,60 @@ class BatchPlan:
     # would write (`batch.detect_track_is_current`,
     # `diffusion_batch.analysis_is_current`).
     skip_current: bool = True
-    # The template's region names, when it was analyzed within regions:
-    # each movie is run within its own regions of those names only.
-    region_classes: Optional[list[str]] = None
+
+
+@dataclass
+class _Output:
+    """One bundle a movie's run would write, and what is there now."""
+
+    job: BatchJob
+    has_bundle: bool = False
+    # The movie's mask has, for this run, changed since the bundle was made.
+    stale: bool = False
+    # The movie has no region of the job's name painted.
+    unpainted: bool = False
+    # The bundle is already what each step would write.
+    detect_current: bool = False
+    analysis_current: bool = False
+
+    def blocked(self, detect: bool) -> str:
+        """Why this can't be run with the ticked steps, or ""."""
+        if detect and self.unpainted:
+            return "not painted"
+        if not detect and not self.has_bundle:
+            # Diffusion alone needs tracks already on disk.
+            return "no results yet"
+        return ""
+
+    def current(self, detect: bool, diffusion: bool) -> bool:
+        """Whether the bundle is already what the ticked steps would write."""
+        if not self.has_bundle or not (detect or diffusion):
+            return False
+        return (not detect or self.detect_current) and (not diffusion or self.analysis_current)
+
+    def state(self, detect: bool, diffusion: bool) -> str:
+        if self.blocked(detect):
+            return self.blocked(detect)
+        if self.current(detect, diffusion):
+            return "up to date"
+        if self.stale:
+            return "mask changed since results"
+        return "has results, not up to date" if self.has_bundle else ""
+
+    def runnable(self, detect: bool, diffusion: bool, skip: bool) -> bool:
+        return not self.blocked(detect) and not (skip and self.current(detect, diffusion))
 
 
 @dataclass
 class _Movie:
-    """One row of the dialog's list: what is on disk for it."""
+    """One row of the dialog's list: a movie and the bundles its run
+    would write -- one, or one per region of the template."""
 
     image_path: Path
-    result_dir: Path
     skipped: bool
-    has_bundle: bool = False
     masked: bool = False
-    stale: bool = False
-    # Region names of its mask as painted now, and of its saved results.
-    mask_names: list[str] = field(default_factory=list)
-    result_names: list[str] = field(default_factory=list)
-    # Its results are already what each step would write.
-    detect_current: bool = False
-    analysis_current: bool = False
+    is_template: bool = False
+    outputs: list[_Output] = field(default_factory=list)
 
 
 def _detect_track_summary(params: dict) -> str:
@@ -170,14 +228,18 @@ class BatchDialog(QDialog):
         self._diffusion_settings = settings_from_summary(saved) if saved is not None else None
         can_detect = self._detect_params.get("sigma") is not None
         self._region_classes = template_region_classes(template)
+        # Raises for two region names that would share a results folder.
+        folders = region_folders(self._region_classes or [])
 
         title = QLabel(f"<b>Template:</b> {template.name}")
         title.setWordWrap(True)
         note = QLabel(
             "Runs this movie's <i>saved</i> settings -- save it first if you changed anything. "
             + (
-                f"It was analyzed within its regions named {html.escape(quoted(self._region_classes))}: only movies "
-                "with a region of that name painted are run, and only within it."
+                f"It was analyzed within its regions named {html.escape(quoted(self._region_classes))}: "
+                "a movie is run for each of those it has painted, within that region alone, and its results "
+                f"go into a folder named after the region ({html.escape(results_root.name)}/"
+                f"{html.escape(folders[self._region_classes[0]])}/…)."
                 if self._region_classes
                 else "Each movie uses its own painted mask, if it has one, and the whole field otherwise."
             )
@@ -206,33 +268,44 @@ class BatchDialog(QDialog):
         diffusion_label.setStyleSheet("color: gray; margin-left: 22px;")
 
         detect_params = DetectTrackParams(**self._detect_params) if can_detect else None
-        diffusion_settings = (
-            DiffusionSettings(**{**self._diffusion_settings, "region_classes": self._region_classes})
-            if has_diffusion
-            else None
-        )
         self.file_list = QListWidget()
         for image_path, result_dir, skipped in entries:
-            movie = _Movie(
-                image_path,
-                result_dir,
-                skipped,
-                has_bundle=has_result(result_dir),
-                masked=has_mask(result_dir),
-                stale=mask_is_stale(result_dir),
-                mask_names=mask_class_names(result_dir),
-                result_names=result_class_names(result_dir),
-            )
-            if movie.has_bundle:
-                movie.detect_current = detect_params is not None and detect_track_is_current(
-                    result_dir, detect_params, self._region_classes
-                )
-                movie.analysis_current = diffusion_settings is not None and analysis_is_current(
-                    result_dir, diffusion_settings
-                )
+            if self._region_classes:
+                # One bundle per region, in the region's own results folder;
+                # the mask stays where the widget saves it.
+                jobs = [
+                    BatchJob(image_path, results_root / folders[region] / result_dir.name, region, result_dir)
+                    for region in self._region_classes
+                ]
+            else:
+                jobs = [BatchJob(image_path, result_dir)]
+            movie = _Movie(image_path, skipped, masked=has_mask(result_dir), is_template=result_dir == template)
+            painted = set(mask_class_names(result_dir))
+            for job in jobs:
+                output = _Output(job, has_bundle=has_result(job.result_dir))
+                output.unpainted = job.region is not None and job.region not in painted
+                if output.has_bundle:
+                    if job.region is None:
+                        output.stale = mask_is_stale(job.result_dir)
+                    elif not output.unpainted:
+                        try:
+                            output.stale = mask_changed(job.result_dir, job.region_classes, job.mask_dir)
+                        except ValueError:
+                            # Named in the mask's table, but with no pixels left.
+                            output.unpainted = True
+                    output.detect_current = detect_params is not None and detect_track_is_current(
+                        job.result_dir, detect_params, job.region_classes, job.mask_dir
+                    )
+                    output.analysis_current = has_diffusion and analysis_is_current(
+                        job.result_dir,
+                        DiffusionSettings(**{**self._diffusion_settings, "region_classes": job.region_classes}),
+                    )
+                movie.outputs.append(output)
             item = QListWidgetItem()
             item.setData(Qt.ItemDataRole.UserRole, movie)
-            item.setToolTip(str(image_path))
+            item.setToolTip(
+                "\n".join([str(image_path), *(f"→ {output.job.result_dir}" for output in movie.outputs)])
+            )
             item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
             item.setCheckState(Qt.CheckState.Unchecked)
             self.file_list.addItem(item)
@@ -299,7 +372,7 @@ class BatchDialog(QDialog):
             if (
                 item.flags() & Qt.ItemFlag.ItemIsEnabled
                 and not movie.skipped
-                and (not movie.has_bundle or movie.stale)
+                and any(not output.has_bundle or output.stale for output in self._runnable(movie))
             ):
                 item.setCheckState(Qt.CheckState.Checked)
         self.file_list.blockSignals(False)
@@ -314,52 +387,34 @@ class BatchDialog(QDialog):
             if item.flags() & Qt.ItemFlag.ItemIsEnabled:
                 item.setCheckState(state)
 
-    def _blocked(self, movie: _Movie, detect: bool) -> str:
-        """Why `movie` can't be run with the ticked steps, or ""."""
-        if not detect and not movie.has_bundle:
-            # Diffusion alone needs tracks already on disk.
-            return "no results yet"
-        if self._region_classes:
-            # Detect + track reads the movie's mask; diffusion alone, the
-            # regions its saved tracks were made within.
-            if detect:
-                missing = missing_classes(movie.mask_names, self._region_classes)
-                if missing:
-                    return f"no {quoted(missing)} region painted"
-            else:
-                missing = missing_classes(movie.result_names, self._region_classes)
-                if missing:
-                    return f"results not made within {quoted(missing)}"
-        return ""
+    def _steps(self) -> tuple[bool, bool, bool]:
+        return self.detect_check.isChecked(), self.diffusion_check.isChecked(), self.skip_check.isChecked()
 
-    def _current(self, movie: _Movie, detect: bool, diffusion: bool) -> bool:
-        """Whether `movie`'s results are already what the ticked steps would write."""
-        if not movie.has_bundle or not (detect or diffusion):
-            return False
-        return (not detect or movie.detect_current) and (not diffusion or movie.analysis_current)
+    def _runnable(self, movie: _Movie) -> list[_Output]:
+        """The bundles of `movie` a run with the ticked steps would write."""
+        return [output for output in movie.outputs if output.runnable(*self._steps())]
+
+    def _row_text(self, movie: _Movie) -> str:
+        detect, diffusion, _skip = self._steps()
+        tags = [tag for tag, on in (("template", movie.is_template), ("masked", movie.masked)) if on]
+        if len(movie.outputs) == 1:
+            output = movie.outputs[0]
+            state = output.state(detect, diffusion)
+            if output.unpainted and detect:
+                state = f"no {quoted([output.job.region])} region painted"
+            tags += [state] if state else []
+        else:
+            # One state per region: "cell body: up to date".
+            tags += [f"{output.job.region}: {output.state(detect, diffusion) or 'to run'}" for output in movie.outputs]
+        return movie.image_path.name + (f"   ({', '.join(tags)})" if tags else "")
 
     def _refresh(self, *_args) -> None:
-        detect = self.detect_check.isChecked()
-        diffusion = self.diffusion_check.isChecked()
-        skip = self.skip_check.isChecked()
+        detect, diffusion, skip = self._steps()
         self.file_list.blockSignals(True)
         for item in self._items():
             movie = item.data(Qt.ItemDataRole.UserRole)
-            blocked = self._blocked(movie, detect)
-            current = self._current(movie, detect, diffusion)
-            if blocked:
-                state = blocked
-            elif current:
-                state = "up to date"
-            elif movie.stale:
-                state = "mask changed since results"
-            elif movie.has_bundle:
-                state = "has results, not up to date"
-            else:
-                state = ""
-            tags = [tag for tag in ("masked" if movie.masked else "", state) if tag]
-            item.setText(movie.image_path.name + (f"   ({', '.join(tags)})" if tags else ""))
-            usable = not blocked and not (skip and current)
+            item.setText(self._row_text(movie))
+            usable = bool(self._runnable(movie))
             flags = item.flags()
             item.setFlags(
                 flags | Qt.ItemFlag.ItemIsEnabled if usable else flags & ~Qt.ItemFlag.ItemIsEnabled
@@ -368,14 +423,14 @@ class BatchDialog(QDialog):
                 item.setCheckState(Qt.CheckState.Unchecked)
         self.file_list.blockSignals(False)
 
-        jobs = self.jobs()
+        movies = self._checked_movies()
+        outputs = [output for movie in movies for output in self._runnable(movie)]
         steps = detect or diffusion
-        self.run_button.setEnabled(bool(jobs) and steps)
-        self.run_button.setText(f"Run {len(jobs)}" if jobs else "Run")
-        overwritten = sum(
-            movie.has_bundle and not (skip and movie.detect_current) for movie in self._checked_movies()
-        )
-        n_blocked = sum(bool(self._blocked(item.data(Qt.ItemDataRole.UserRole), detect)) for item in self._items())
+        self.run_button.setEnabled(bool(outputs) and steps)
+        self.run_button.setText(f"Run {len(movies)}" if movies else "Run")
+        overwritten = sum(output.has_bundle and not (skip and output.detect_current) for output in outputs)
+        every = [item.data(Qt.ItemDataRole.UserRole) for item in self._items()]
+        n_blocked = sum(all(output.blocked(detect) for output in movie.outputs) for movie in every)
         notes = []
         if detect and overwritten:
             notes.append(f"{overwritten} of these already have results -- detect+track replaces them.")
@@ -384,7 +439,7 @@ class BatchDialog(QDialog):
         if self._region_classes and n_blocked:
             notes.append(
                 f"{n_blocked} movie{'s' if n_blocked != 1 else ''} can't be run: paint a region named "
-                f"{quoted(self._region_classes)} on each first."
+                + " or ".join(f'"{name}"' for name in self._region_classes) + " on each first."
                 if detect
                 else f"{n_blocked} movie{'s' if n_blocked != 1 else ''} can't be run without detect + track."
             )
@@ -398,7 +453,8 @@ class BatchDialog(QDialog):
         ]
 
     def jobs(self) -> list[BatchJob]:
-        return [BatchJob(movie.image_path, movie.result_dir) for movie in self._checked_movies()]
+        """One per bundle to write: per ticked movie, or per region of it the run can use."""
+        return [output.job for movie in self._checked_movies() for output in self._runnable(movie)]
 
     def plan(self) -> BatchPlan:
         return BatchPlan(
@@ -409,7 +465,6 @@ class BatchDialog(QDialog):
             diffusion=self.diffusion_check.isChecked(),
             write_config=self.config_check.isChecked(),
             skip_current=self.skip_check.isChecked(),
-            region_classes=self._region_classes,
         )
 
 
@@ -444,16 +499,7 @@ def run_batch_worker(plan: BatchPlan, cancel_event: threading.Event, emitter: Ba
         if plan.detect_track
         else None
     )
-    diffusion_settings = (
-        DiffusionSettings(
-            **{
-                **settings_from_summary(load_diffusion_summary(plan.template) or {}),
-                "region_classes": plan.region_classes,
-            }
-        )
-        if plan.diffusion
-        else None
-    )
+    diffusion_template = settings_from_summary(load_diffusion_summary(plan.template) or {}) if plan.diffusion else None
     if plan.detect_track:
         import spotsolve
         import napari_gemscape2
@@ -475,12 +521,18 @@ def run_batch_worker(plan: BatchPlan, cancel_event: threading.Event, emitter: Ba
     for index, job in enumerate(plan.jobs):
         if cancel_event.is_set():
             return False
-        emitter.job_started.emit(index, job.image_path.name)
+        emitter.job_started.emit(index, job.label)
         notes: list[str] = []
         try:
+            # Within the job's region alone, when the template has regions.
+            diffusion_settings = (
+                DiffusionSettings(**{**diffusion_template, "region_classes": job.region_classes})
+                if diffusion_template is not None
+                else None
+            )
             tracked = False
             if detect_params is not None and plan.skip_current and detect_track_is_current(
-                job.result_dir, detect_params, plan.region_classes
+                job.result_dir, detect_params, job.region_classes, job.mask_dir
             ):
                 notes.append("detect+track up to date")
             elif detect_params is not None:
@@ -491,7 +543,8 @@ def run_batch_worker(plan: BatchPlan, cancel_event: threading.Event, emitter: Ba
                     packages=packages,
                     progress_callback=detect_progress,
                     cancel_event=cancel_event,
-                    region_classes=plan.region_classes,
+                    region_classes=job.region_classes,
+                    mask_dir=job.mask_dir,
                 )
                 tracked = True
                 emitter.bundle_written.emit(index, extra["n_tracks"])
@@ -512,6 +565,8 @@ def run_batch_worker(plan: BatchPlan, cancel_event: threading.Event, emitter: Ba
                 )
                 if not report.units_known:
                     notes.append("! no pixel size / frame interval recorded: units are px and frames")
+            if job.region:
+                notes.append(f"in {job.result_dir}")
         except PipelineCancelled:
             emitter.job_finished.emit(index, False, "cancelled")
             return False

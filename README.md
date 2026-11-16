@@ -153,13 +153,33 @@ amber, and the batch dialog ticks that movie to be run again. So you can also
 batch first, then mask the movies that need it and batch again.
 
 That is a batch from a template analyzed over the whole field. A template
-analyzed with "restrict to regions" on asks more of the other movies: each must
-have a region with the same name as each of the template's painted in its own
-mask, and is detected, tracked and analyzed within those regions alone. If the
-template was analyzed within a region named "cell body", a movie is only run
-once it has a "cell body" region of its own, and anything else painted on it (an
-"axon", say) is left out of that run. Movies without the region are listed
-greyed out in the batch dialog, with what they lack. Names must match exactly.
+analyzed with "restrict to regions" on asks more of the movies, and runs each of
+its region names on its own. A movie is run for a region only if a region of
+that name is painted in its own mask, and is detected, tracked and analyzed
+within that region alone; anything else painted on it is left out of that run.
+Names must match exactly. Each region's bundles go into a results folder named
+after it, one bundle per movie:
+
+```
+results/
+    movie_1/                 the movie's mask, as painted (mask.tif, mask.json)
+    cell body/
+        movie_1/             movie_1 within its "cell body"
+        movie_2/
+        batch_<template>.toml
+    primary dendrite/
+        movie_1/             movie_1 within its "primary dendrite"
+```
+
+So a template with a "cell body" and a "primary dendrite" gives a movie that has
+both two bundles, and one that has only a cell body one. Movies with none of the
+regions are listed greyed out in the batch dialog, with what they lack. The
+template's own movie is run with the rest, so each region folder holds it too.
+A character a folder name can't hold (`/`, `:`, ...) becomes `_`. Each region
+folder is a results folder like any other: `gemscape2 view "results/cell
+body/movie_1"` opens one of its bundles, and the config written into it re-runs
+or pools that region alone. The rows of the experiment list still show each
+movie's own bundle (`results/<movie>/`), which these runs leave as it is.
 
 Reopening a row that already has a bundle resumes it: the saved points are the
 session's detections, so Track links them without re-running detect, and the
@@ -347,9 +367,11 @@ run them again anyway. A movie with results that are not up to date (other
 settings, or another mask) is marked so and left for you to tick, since detect +
 track replaces what it has.
 
-If the template was analyzed with "restrict to regions" on, only movies with a
-region of the same name painted can be run, each within that region alone (see
-Regions above).
+If the template was analyzed with "restrict to regions" on, a movie is run once
+per region of the template it has painted, within that region alone, and the
+results go to `results/<region name>/<movie>/` -- "cell body" results in a
+`cell body` folder, "primary dendrite" results in a `primary dendrite` folder
+(see Regions above). Each region folder gets its own `batch_<template>.toml`.
 
 Headless batch run (see `pyproject.toml`'s `[project.scripts]` entry `gemscape2`):
 
@@ -372,14 +394,17 @@ folder already holds a painted mask (`mask.tif` + `mask.json`, saved as you
 paint it in the widget) is restricted to it, and one without is analyzed over
 the whole field. With `region_classes` set, every input is instead run within
 its regions of those names alone, and one whose mask lacks them is skipped (the
-command then exits with an error after the rest). "Batch from this movie…"
-writes that key when its template was analyzed within regions; unlike the
-dialog, the CLI runs every input it is given, up to date or not.
+command then exits with an error after the rest). `mask_root` names the results
+folder the masks are read from when it is not `results_root`. "Batch from this
+movie…" writes both when its template was analyzed within regions, one config
+per region with that region's folder as `results_root`; unlike the dialog, the
+CLI runs every input it is given, up to date or not.
 
 ```toml
 results_root = "results"
 template = "results/beads_dense"   # optional
 region_classes = ["cell body"]     # optional: only within regions of these names
+mask_root = "results"              # optional: where the masks are (default: results_root)
 
 [[inputs]]
 path = "data/beads_timelapse_dense_2.tif"
