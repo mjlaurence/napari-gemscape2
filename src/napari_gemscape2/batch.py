@@ -20,6 +20,11 @@ the bundle goes into a results folder named after the region
 region's results sit together. The movie's mask is still read from its
 usual result folder (`mask_dir`), where the widget saves it.
 
+A movie run on its own in the widget within regions is saved the same
+way (`split_by_region`, `region_params`): one bundle per region name, in
+that region's results folder, so a region's results sit together however
+they were made.
+
 `detect_track_is_current` (and `diffusion_batch.analysis_is_current`) say
 whether a movie's saved results are already what a step would write, so
 a batch can leave them alone.
@@ -36,6 +41,7 @@ from pathlib import Path
 from typing import Iterable, Optional, Sequence
 
 import numpy as np
+import polars as pl
 
 from napari_gemscape2.pipeline import (
     DEFAULT_CAMERA_KWARGS,
@@ -45,7 +51,7 @@ from napari_gemscape2.pipeline import (
     detect_track_params_from_manifest,
     run_detect_track,
 )
-from napari_gemscape2.regions import Regions, keep_classes
+from napari_gemscape2.regions import Regions, keep_classes, label_points
 from napari_gemscape2.results import (
     TRACKS_FILENAME,
     build_manifest,
@@ -100,10 +106,10 @@ def region_folders(region_classes: Sequence[str]) -> dict[str, str]:
 
 @dataclass
 class RegionResult:
-    """What a batch within one region of a movie's mask has left for it."""
+    """What a run within one region of a movie's mask has left for it."""
 
     region: str
-    # Where that batch writes the movie's bundle (`region_results_root`).
+    # Where that run writes the movie's bundle (`region_results_root`).
     result_dir: Path
     analyzed: bool = False
     n_tracks: Optional[int] = None
@@ -114,7 +120,7 @@ class RegionResult:
 def region_results(result_dir: str | Path) -> list[RegionResult]:
     """One `RegionResult` per region painted in the mask of the movie
     whose own result folder is `result_dir`, in label order: whether a
-    batch within that region has written its bundle
+    run within that region (a batch's, or the movie's own) has written its bundle
     (`<results_root>/<region>/<movie>/`), how many tracks it holds, and
     whether the region was repainted since. Empty for a movie without a
     mask."""
@@ -132,6 +138,69 @@ def region_results(result_dir: str | Path) -> list[RegionResult]:
                 result.stale = True
         found.append(result)
     return found
+
+
+def split_by_region(
+    points_df: pl.DataFrame,
+    tracks_df: Optional[pl.DataFrame],
+    labels: np.ndarray,
+    regions: Regions,
+) -> list[tuple[str, pl.DataFrame, Optional[pl.DataFrame], np.ndarray, Regions]]:
+    """One movie's results within its regions, taken apart by region
+    name: `(name, points, tracks, labels, regions)` for each name painted
+    in `labels`, in label order -- what a run within the regions of that
+    name alone holds (`movie_mask`), so a region's bundle reads the same
+    whether the movie was run on its own or by a batch. `tracks` is None
+    when `tracks_df` is. A detection outside every region belongs to
+    none of them."""
+
+    def within(df: Optional[pl.DataFrame], own: list[int]) -> Optional[pl.DataFrame]:
+        if df is None:
+            return None
+        if "region" not in df.columns:
+            df = label_points(df, labels, regions)
+        return df.filter(pl.col("region").is_in(own))
+
+    parts = []
+    for name in regions.class_names():
+        kept_labels, kept_regions = keep_classes(labels, regions, [name])
+        own = sorted(kept_regions.table)
+        if own:  # named in the table, and painted
+            parts.append((name, within(points_df, own), within(tracks_df, own), kept_labels, kept_regions))
+    return parts
+
+
+# A manifest's counts over everything a run linked: they can't be told
+# apart by region afterwards.
+_WHOLE_RUN_COUNTS = (
+    "n_points_dropped_invalid",
+    "n_points_dropped_flagged",
+    "n_points_dropped_by_filter",
+    "n_tracks_linked",
+)
+
+
+def region_params(
+    params: dict, region: str, *, n_points: int, n_tracks: Optional[int], alone: bool
+) -> dict:
+    """A run's manifest `params` as the bundle of one of its regions
+    records them (`split_by_region`): the region's own counts and, from
+    `track_summary_by_class`, its own linking numbers, with
+    `region_classes` as `detect_track_bundle` records it. `alone` says
+    the run held no other region, so its whole-run counts are this
+    region's too."""
+    own = dict(params)
+    by_class = own.get("track_summary_by_class") or {}
+    linked = by_class.get(region)
+    if linked is not None:
+        own.update({key: value for key, value in linked.items() if key not in ("n_regions", "n_tracks")})
+    own["track_summary_by_class"] = {region: linked} if linked is not None else None
+    if not alone:
+        own.update(dict.fromkeys(_WHOLE_RUN_COUNTS))
+    own["n_points"] = n_points
+    own["n_tracks"] = n_tracks
+    own["region_classes"] = [region]
+    return own
 
 
 def quoted(names: Iterable[str]) -> str:

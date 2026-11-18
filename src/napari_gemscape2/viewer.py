@@ -385,9 +385,11 @@ def load_image_display(image_path: str | Path, channel: int = 0, z_index: int = 
     )
 
 
-def load_result_display(bundle_dir: str | Path) -> ResultDisplay:
+def load_result_display(bundle_dir: str | Path, mask_dir: str | Path | None = None) -> ResultDisplay:
     """Read a bundle's tables and its source image. Thread-safe, like
-    `load_image_display`."""
+    `load_image_display`. `mask_dir` is where the movie's mask as painted
+    now is read from when that is not `bundle_dir`: a bundle in a
+    region's own results folder (`batch.region_results_root`)."""
     points_df, tracks_df, manifest, labels, regions = load_result(bundle_dir)
     params = manifest.get("params", {})
     image = load_image_display(
@@ -395,7 +397,7 @@ def load_result_display(bundle_dir: str | Path) -> ResultDisplay:
         channel=params.get("channel", 0),
         z_index=params.get("z_index", 0),
     )
-    mask_labels, mask_regions = load_mask(bundle_dir)
+    mask_labels, mask_regions = load_mask(mask_dir if mask_dir is not None else bundle_dir)
     return ResultDisplay(
         Path(bundle_dir), image, points_df, tracks_df, manifest, labels, regions, mask_labels, mask_regions
     )

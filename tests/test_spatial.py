@@ -105,11 +105,31 @@ def test_the_saved_run_restores(project):
     assert (cols["spatial_class_neighbours"] == cols["spatial_class_neighbours_right"]).all()
 
 
-def test_a_template_reruns_the_spatial_classes_but_not_its_number(project):
+def test_a_template_reruns_the_spatial_classes_and_a_number_set_there(project):
     summary = json.loads((project / "results" / "cell_1" / "diffusion_summary.json").read_text(encoding="utf-8"))
     kw = settings_from_summary(summary)
     assert kw["spatial"] is True and kw["spatial_shuffles"] == 19
+    # It took its suggested number, so each movie takes its own.
     assert "spatial_n_classes" not in kw
+    # A number picked in the widget is the template's, and every movie of the batch gets as many.
+    fixed = {**summary, "spatial": {**summary["spatial"], "options": {**summary["spatial"]["options"], "n_classes": 2}}}
+    assert settings_from_summary(fixed)["spatial_n_classes"] == 2
+    # 0 (what a TOML config can write for "none") is each movie's own.
+    assert DiffusionSettings(spatial=True, spatial_n_classes=0).spatial_n_classes is None
+
+
+def test_a_bundle_that_chose_its_own_number_is_not_current_for_a_set_one(project):
+    from napari_gemscape2.diffusion_batch import analysis_is_current
+
+    from dataclasses import replace
+
+    result_dir = project / "results" / "cell_1"
+    summary = json.loads((result_dir / "diffusion_summary.json").read_text(encoding="utf-8"))
+    own = DiffusionSettings(**settings_from_summary(summary))
+    assert analysis_is_current(result_dir, own)
+    # It found 2 on its own; a template that set 2 still asks for the run with 2 set.
+    assert not analysis_is_current(result_dir, replace(own, spatial_n_classes=2))
+    assert not analysis_is_current(result_dir, replace(own, spatial_n_classes=3))
 
 
 def test_figures_draw(project):

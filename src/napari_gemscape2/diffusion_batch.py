@@ -88,8 +88,10 @@ class DiffusionSettings:
     # d_log10_D, cell_points); any key left out keeps the default.
     alpha_D_grid: dict = field(default_factory=dict)
     # When set, also find spatial classes of D among the tracks the filters
-    # pass (`spatial`): `spatial_n_classes` of them, or the suggested number
-    # when None, tested against `spatial_shuffles` shuffles of the positions.
+    # pass (`spatial`): `spatial_n_classes` of them, or each movie's
+    # suggested number when None (or 0, which a TOML config can write),
+    # tested against `spatial_shuffles` shuffles of the positions. A
+    # template whose number was set in the widget passes it on.
     spatial: bool = False
     spatial_n_classes: Optional[int] = None
     spatial_shuffles: int = N_SHUFFLES
@@ -107,6 +109,7 @@ class DiffusionSettings:
 
     def __post_init__(self):
         self.region_classes = list(self.region_classes) if self.region_classes else None
+        self.spatial_n_classes = int(self.spatial_n_classes) if self.spatial_n_classes else None
         self.msd_window  # validates
         fbm_options(self.min_frames, grid=self.alpha_D_grid), joint_grid(self.alpha_D_grid)  # validate
         self.spatial_options()
@@ -142,8 +145,10 @@ def settings_from_summary(summary: dict) -> dict:
         **{k: v for k, v in (summary.get("msd") or {}).items() if k.startswith("msd_")},
         "alpha_D_tau_ref_s": (summary.get("alpha_D") or {}).get("tau_ref_s"),
         "alpha_D_grid": (summary.get("alpha_D") or {}).get("grid"),
-        # Not the number of classes: that is each movie's own, the suggested one unless set in [diffusion].
         "spatial": True if summary.get("spatial") else None,
+        # The number of classes when it was set (the widget's *classes*), so every movie of a batch is split
+        # into as many; None when the template took its suggested number, and then each movie takes its own.
+        "spatial_n_classes": spatial.get("n_classes"),
         "spatial_shuffles": spatial.get("n_shuffles"),
         "min_track_length": record.get("min_track_length"),
         "filters": (
@@ -265,15 +270,16 @@ def analysis_is_current(result_dir: str | Path, settings: DiffusionSettings) -> 
     """Whether the analysis saved in `result_dir` is already the one
     `analyze_bundle` would write with `settings` (a template's): the same
     settings and exposure, fitted on the bundle's tracks as they are now
-    (`diffusion.tracks_fingerprint`). The number of spatial classes is
-    each movie's own and not compared; nor are the package versions."""
+    (`diffusion.tracks_fingerprint`). A set number of spatial classes is
+    compared like any setting (a bundle that chose its own number is not
+    current for a template that set one); the package versions are not."""
     result_dir = Path(result_dir)
     saved = load_diffusion_summary(result_dir)
     if saved is None or not all((result_dir / name).exists() for name in (TRACKS_SUMMARY_FILENAME, LOGLIK_D_FILENAME)):
         return False
     try:
         was = DiffusionSettings(**settings_from_summary(saved))
-        if replace(was, exposure_s=settings.exposure_s, spatial_n_classes=settings.spatial_n_classes) != settings:
+        if replace(was, exposure_s=settings.exposure_s) != settings:
             return False
         bundle = _bundle_tracks(result_dir, settings)
         return (

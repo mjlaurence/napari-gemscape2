@@ -246,7 +246,8 @@ def diffusion(
         # template saved with them sets it): classes numbered by increasing
         # D, a test for a spatial pattern against shuffled positions, and
         # the spatial_* columns in tracks_summary.csv. The number of classes
-        # is each movie's suggested one unless set here.
+        # is the template's when it was set there, else each movie's
+        # suggested one; set it here (0: each movie's suggested one).
         spatial = true
         spatial_n_classes = 2
         spatial_shuffles = 99

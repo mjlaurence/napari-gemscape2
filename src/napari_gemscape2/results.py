@@ -22,6 +22,13 @@ whole field. When the two differ the results are out of date
 too can make results out of date; with no `mask.json` at all the movie
 has no mask.
 
+The mask is always in the movie's own result folder,
+`<results_root>/<movie>/`. Results made within its regions are not: each
+region name has a results folder of its own, and the movie's bundle for
+that region is `<results_root>/<region>/<movie>/`, whether the movie was
+run on its own or by a batch (`batch.region_results_root`,
+`batch.split_by_region`).
+
 and, once the diffusion widget has saved an analysis of it
 (`write_diffusion_results`):
     <result_dir>/tracks_summary.csv       one row per track

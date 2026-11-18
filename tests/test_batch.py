@@ -14,8 +14,10 @@ from napari_gemscape2.batch import (
     detect_track_is_current,
     movie_mask,
     region_folders,
+    region_params,
     region_results,
     region_results_root,
+    split_by_region,
     template_region_classes,
     write_batch_config,
 )
@@ -26,7 +28,7 @@ from napari_gemscape2.diffusion_batch import (
     settings_from_summary,
 )
 from napari_gemscape2.pipeline import DetectTrackParams, detect_track_params_from_manifest
-from napari_gemscape2.regions import Region, Regions, keep_classes
+from napari_gemscape2.regions import Region, Regions, keep_classes, label_points
 from napari_gemscape2.results import (
     build_manifest,
     load_diffusion_summary,
@@ -380,6 +382,10 @@ def test_a_row_is_green_once_every_painted_region_is_analyzed_and_orange_until_t
     assert rows["all"].entry.count_text() == "8 tracks in 2 regions"
     assert rows["some"].entry.count_text() == "1 of 2 regions analyzed"
     assert rows["own"].entry.count_text() == "9 tracks" and rows["none"].entry.count_text() == ""
+    # What each row can show: a bundle per region analyzed, and one of its own from before those.
+    assert rows["all"].entry.bundles() == [("cell body", results / "cell body" / "all"), ("axon", results / "axon" / "all")]
+    assert rows["own"].entry.bundles() == [("all regions together", results / "own")]
+    assert rows["none"].entry.bundles() == []
     from qtpy.QtCore import Qt
 
     tooltip = rows["some"].data(Qt.ItemDataRole.ToolTipRole)
@@ -401,3 +407,208 @@ def test_a_row_is_green_once_every_painted_region_is_analyzed_and_orange_until_t
     save_mask(results / "all", labels, regions)
     rows["all"].entry.refresh_mask_state()
     assert rows["all"].entry.dot_color() == PARTIAL_COLOR
+
+
+def test_results_within_regions_come_apart_by_region_name():
+    labels, regions = _two_halves()
+    points = label_points(
+        pl.DataFrame({"frame": [0, 0, 1], "y": [5.0, 5.0, 5.0], "x": [10.0, 80.0, 12.0]}), labels, regions
+    )
+    tracks = points.with_columns(pl.Series("track_id", [0, 1, 0]))
+    parts = {name: rest for name, *rest in split_by_region(points, tracks, labels, regions)}
+    assert list(parts) == ["cell body", "axon"]
+    cell_points, cell_tracks, cell_labels, cell_regions = parts["cell body"]
+    assert cell_points["x"].to_list() == [10.0, 12.0] and cell_tracks["track_id"].unique().to_list() == [0]
+    assert set(np.unique(cell_labels)) == {0, 1} and cell_regions.class_names() == ["cell body"]
+    assert parts["axon"][0]["x"].to_list() == [80.0] and parts["axon"][1]["track_id"].to_list() == [1]
+    # A save of the detections alone has no tracks to take apart; rows not stamped yet are placed by position.
+    assert split_by_region(points, None, labels, regions)[1][2] is None
+    unstamped = split_by_region(points.drop("region", "region_class"), None, labels, regions)
+    assert [part[1]["x"].to_list() for part in unstamped] == [[10.0, 12.0], [80.0]]
+    # Two regions of one name are one part; a name with nothing painted is none.
+    regions.table[2] = Region("cell body")
+    regions.table[3] = Region("nucleus")
+    (name, both, *_rest), = split_by_region(points, tracks, labels, regions)
+    assert name == "cell body" and both.height == 3
+
+    params = {
+        "sigma_px": 1.3, "n_points": 3, "n_tracks": 2, "n_tracks_linked": 2, "D_est_um2_s": 1.0,
+        "track_summary_by_class": {
+            "cell body": {"n_regions": 1, "D_est_um2_s": 0.4, "n_tracks": 1},
+            "axon": {"n_regions": 1, "D_est_um2_s": 2.0, "n_tracks": 1},
+        },
+    }
+    own = region_params(params, "cell body", n_points=2, n_tracks=1, alone=False)
+    assert own["region_classes"] == ["cell body"] and (own["n_points"], own["n_tracks"]) == (2, 1)
+    # Its own linking numbers; a count over the whole run is no region's.
+    assert own["D_est_um2_s"] == 0.4 and own["n_tracks_linked"] is None and own["sigma_px"] == 1.3
+    assert list(own["track_summary_by_class"]) == ["cell body"]
+    assert params["n_tracks_linked"] == 2 and "region_classes" not in params
+    # The only region of its run keeps the run's numbers.
+    alone = region_params({"n_tracks_linked": 5, "D_est_um2_s": 1.0}, "axon", n_points=4, n_tracks=None, alone=True)
+    assert alone["n_tracks_linked"] == 5 and alone["D_est_um2_s"] == 1.0 and alone["n_tracks"] is None
+
+
+def _session(widget, item, qtbot, mask=None):
+    """Detect and link the movie of `item` as its row's Detect and Track buttons do, on this thread --
+    within `mask` (`(labels, regions)`, painted on its regions layer) or over the whole field."""
+    from napari_gemscape2.pipeline import run_detect_step, run_track_step
+    from napari_gemscape2.viewer import add_regions_layer
+
+    widget.list_view.setCurrentItem(item)
+    qtbot.waitUntil(lambda: widget._loaded is not None and widget._loaded[0] is item, timeout=20000)
+    session = widget._ensure_session(item)
+    roi = None
+    if mask is not None:
+        add_regions_layer(widget.viewer, *mask)
+        widget._pick_regions_layer("regions")
+        roi, session.labels, session.regions = widget._build_regions(session.image.shape[1:])
+    run_detect_step(session, sigma=PARAMS.sigma, camera_kwargs=PARAMS.camera_kwargs, mask=roi)
+    widget._on_detect_finished(item, session)
+    run_track_step(session, PARAMS.search_radius, min_track_length=PARAMS.min_track_length)
+    widget._on_track_finished(item, session)
+    return session
+
+
+@needs_qt
+def test_a_movie_run_within_regions_is_saved_to_each_regions_folder(qtbot, tmp_path):
+    from napari.components import ViewerModel
+
+    from napari_gemscape2.widgets.batch_dialog import BatchDialog
+    from napari_gemscape2.widgets.experiment_list import STATUS_COLORS, ExperimentListWidget, Status
+
+    results = tmp_path / "results"
+    for seed, name in enumerate(("first", "second", "single", "whole")):
+        _movie(tmp_path / f"{name}.ome.tif", seed)
+    widget = ExperimentListWidget(ViewerModel())
+    qtbot.addWidget(widget)
+    widget.list_view.load_folder(tmp_path)
+    rows = {item.entry.image_path.name.split(".")[0]: item for item in widget.list_view.items()}
+    item, own = rows["first"], rows["first"].entry.result_dir
+    save_mask(rows["second"].entry.result_dir, *_two_halves())
+
+    session = _session(widget, item, qtbot, _two_halves())
+    assert set(session.points_df["region_class"].unique()) == {"cell body", "axon"}
+    # Two regions: the session's layers belong to no one bundle until it is saved.
+    assert widget._session_bundle_dir() is None
+    assert widget._save_result()
+
+    cell, axon = results / "cell body" / own.name, results / "axon" / own.name
+    assert not (own / "manifest.json").exists()
+    assert load_mask(own)[1].class_names() == ["cell body", "axon"]
+    n_tracks = 0
+    for region_dir, region, side in ((cell, "cell body", lambda x: x < W / 2), (axon, "axon", lambda x: x >= W / 2)):
+        points, tracks, manifest, _labels, regions = load_result(region_dir)
+        assert points.height and points["region_class"].unique().to_list() == [region]
+        assert tracks.height and side(tracks["x"]).all()
+        assert regions.class_names() == [region] and manifest["params"]["region_classes"] == [region]
+        assert manifest["params"]["n_points"] == points.height
+        assert manifest["params"]["n_tracks"] == tracks["track_id"].n_unique()
+        n_tracks += tracks["track_id"].n_unique()
+        # What a batch within that region would write for this movie: it leaves it alone.
+        params = DetectTrackParams(**detect_track_params_from_manifest(manifest))
+        assert detect_track_is_current(region_dir, params, [region], own)
+    assert session.tracks_df["track_id"].n_unique() == n_tracks
+
+    # The row follows its regions' folders, having no bundle of its own.
+    assert item.entry.status is Status.UNTOUCHED and item.entry.dot_color() == STATUS_COLORS[Status.COMPLETE]
+    assert item.entry.count_text() == f"{n_tracks} tracks in 2 regions"
+
+    # One region's bundle is on screen at a time, the first to start with; the picker has the other.
+    qtbot.waitUntil(lambda: widget._shown_bundle == cell and widget._session is not None, timeout=20000)
+    picker = widget.bundle_picker
+    assert not widget.bundle_row.isHidden()
+    assert [picker.itemText(i) for i in range(picker.count())] == ["cell body", "axon"] and picker.currentIndex() == 0
+    assert widget._session.points_df["region_class"].unique().to_list() == ["cell body"]
+    assert widget.viewer.layers["tracks"].metadata["result_dir"] == str(cell.resolve())
+    assert widget._session_bundle_dir() == cell and widget._current_bundle(item) == cell
+    widget._on_bundle_picked(1)
+    qtbot.waitUntil(lambda: widget._shown_bundle == axon and widget._session is not None, timeout=20000)
+    assert widget.viewer.layers["tracks"].metadata["result_dir"] == str(axon.resolve())
+    assert picker.currentIndex() == 1
+
+    # Saving that bundle again writes it alone.
+    untouched = (cell / "manifest.json").stat().st_mtime_ns
+    assert widget._save_result()
+    assert (cell / "manifest.json").stat().st_mtime_ns == untouched
+    assert widget._shown_bundle == axon and not (own / "manifest.json").exists()
+    assert load_result(axon)[2]["params"]["region_classes"] == ["axon"]
+
+    # It is the template of a batch from this movie: within its region, and never run over itself.
+    entries = [(other.entry.image_path, other.entry.result_dir, False) for other in widget.list_view.items()]
+    dialog = BatchDialog(widget._current_bundle(item), results, entries)
+    qtbot.addWidget(dialog)
+    assert set(_rows(dialog)) == {"second", "single", "whole"}
+    dialog._check_all(True)
+    (job,) = dialog.jobs()
+    assert (job.image_path, job.region) == (rows["second"].entry.image_path, "axon")
+    assert job.result_dir == results / "axon" / rows["second"].entry.result_dir.name
+    assert job.mask_dir == rows["second"].entry.result_dir
+
+    # One region painted: the session is that region's bundle from the start, and stays up when saved.
+    one = rows["single"]
+    labels, regions = _two_halves()
+    session = _session(widget, one, qtbot, keep_classes(labels, regions, ["cell body"]))
+    only = results / "cell body" / one.entry.result_dir.name
+    assert widget._session_bundle_dir() == only
+    assert widget._save_result()
+    assert widget._session is session and widget._shown_bundle == only
+    assert widget.viewer.layers["tracks"].metadata["result_dir"] == str(only.resolve())
+    assert [picker.itemText(i) for i in range(picker.count())] == ["cell body"] and not widget.bundle_row.isHidden()
+    manifest = load_manifest(only)
+    assert manifest["params"]["region_classes"] == ["cell body"]
+    assert manifest["params"]["n_tracks"] == session.tracks_df["track_id"].n_unique()
+    assert not (one.entry.result_dir / "manifest.json").exists()
+    assert one.entry.dot_color() == STATUS_COLORS[Status.COMPLETE]
+
+    # A movie run over the whole field keeps its bundle where it was.
+    bare = rows["whole"]
+    _session(widget, bare, qtbot)
+    assert widget._session_bundle_dir() == bare.entry.result_dir
+    assert widget._save_result()
+    assert (bare.entry.result_dir / "manifest.json").exists() and bare.entry.status is Status.COMPLETE
+    assert load_manifest(bare.entry.result_dir)["params"].get("region_classes") is None
+    assert widget._shown_bundle == bare.entry.result_dir and widget.bundle_row.isHidden()
+    assert sorted(path.name for path in results.iterdir() if (path / own.name).is_dir()) == ["axon", "cell body"]
+
+
+@needs_qt
+@pytest.mark.parametrize("how", ["table", "layer"])
+def test_a_region_renamed_reaches_the_saved_mask_even_when_work_started_before_the_load(qtbot, tmp_path, how):
+    """Naming the region "cell body" -- in the regions table, or by renaming its layer in napari's layer list --
+    is saved as the movie's mask, also when Detect was pressed before the movie had finished loading."""
+    from napari.components import ViewerModel
+    from qtpy.QtCore import Qt
+
+    from napari_gemscape2.widgets.experiment_list import ExperimentListWidget
+
+    _movie(tmp_path / "a.ome.tif", 0)
+    widget = ExperimentListWidget(ViewerModel())
+    qtbot.addWidget(widget)
+    widget.list_view.load_folder(tmp_path)
+    (item,) = widget.list_view.items()
+    widget.list_view.setCurrentItem(item)
+    widget._ensure_session(item)  # what Detect does first, before the row's load has landed
+    widget._on_new_regions_layer_requested()
+    layer = widget._regions_layer
+    rows, cols = np.nonzero(np.ones((H, W // 2), bool))
+    layer.data_setitem((rows, cols), 1)
+    panel = widget.params_panel.regions_panel
+    qtbot.waitUntil(lambda: panel.table.rowCount() == 1, timeout=2000)
+    if how == "table":
+        edit = panel.table.cellWidget(0, 2).lineEdit()
+        edit.selectAll()
+        qtbot.keyClicks(edit, "cell body")
+        qtbot.keyClick(edit, Qt.Key.Key_Return)
+    else:
+        layer.name = "cell body"
+        assert panel.table.cellWidget(0, 2).currentText() == "cell body"
+        # A region painted on it afterwards takes the layer's name too; one named in the table keeps its own.
+        layer.data_setitem((np.array([0]), np.array([W - 1])), 2)
+        qtbot.waitUntil(lambda: panel.table.rowCount() == 2, timeout=2000)
+    qtbot.waitUntil(lambda: (item.entry.result_dir / "mask.json").exists(), timeout=3000)
+    widget._autosave_regions(item)
+    assert set(load_mask(item.entry.result_dir)[1].class_names()) == {"cell body"}
+    # An unnamed layer ("regions", napari's "Labels") names nothing.
+    layer.name = "Labels [2]"
+    assert set(panel.regions().class_names()) == {"cell body"}

@@ -23,10 +23,15 @@ only if its own mask has a region of that name, within that region
 alone, and the bundle goes into a results folder named after the region
 (`batch.region_results_root`: `results/cell body/<movie>/`), so a
 movie with two of the template's regions gets two bundles. The movie's
-mask is still read from its usual result folder. The template's own
-movie is listed too, since its region folders need it like any other.
-Movies with none of the regions are listed, greyed out, with what they
-lack.
+mask is still read from its usual result folder. Movies with none of the
+regions are listed, greyed out, with what they lack.
+
+The template is usually such a bundle itself: a movie run on its own
+within a region is saved to that region's folder (see
+`widgets/experiment_list.py`). It is never run by its own batch -- that
+would overwrite the settings being reused -- so its movie is listed only
+for a region whose bundle is not the template (a template holding
+several regions, saved before each region had its own folder).
 
 Movies with no results, and those whose mask changed since their results
 were saved (`results.mask_is_stale`), are ticked to start with. A movie
@@ -199,14 +204,19 @@ def _diffusion_summary_text(settings: dict) -> str:
     parts.append(f"MSD {MSDWindow.from_settings(settings).text()}")
     if settings.get("alpha_D_tau_ref_s") is not None:
         parts.append(f"α · D at τ_ref {settings['alpha_D_tau_ref_s']:g} s")
+    if settings.get("spatial"):
+        n = settings.get("spatial_n_classes")
+        parts.append(f"{n} spatial classes" if n else "spatial classes: each movie's suggested number")
     if settings.get("filters"):
         parts.append(f"filters: {', '.join(sorted(settings['filters']))}")
     return " · ".join(parts)
 
 
 class BatchDialog(QDialog):
-    """Pick which movies to run and which steps. `entries` are the other
-    rows of the list, as `(image_path, result_dir, skipped)`."""
+    """Pick which movies to run and which steps. `entries` are the rows
+    of the list as `(image_path, result_dir, skipped)`, `result_dir` each
+    movie's own result folder (where its mask is); `template` is the
+    bundle whose settings are run, in a region's results folder or not."""
 
     def __init__(
         self,
@@ -231,7 +241,9 @@ class BatchDialog(QDialog):
         # Raises for two region names that would share a results folder.
         folders = region_folders(self._region_classes or [])
 
-        title = QLabel(f"<b>Template:</b> {template.name}")
+        # With its region's folder, for a bundle in one: "cell body/movie_1".
+        shown = template.relative_to(results_root).as_posix() if template.is_relative_to(results_root) else template.name
+        title = QLabel(f"<b>Template:</b> {html.escape(shown)}")
         title.setWordWrap(True)
         note = QLabel(
             "Runs this movie's <i>saved</i> settings -- save it first if you changed anything. "
@@ -279,7 +291,13 @@ class BatchDialog(QDialog):
                 ]
             else:
                 jobs = [BatchJob(image_path, result_dir)]
-            movie = _Movie(image_path, skipped, masked=has_mask(result_dir), is_template=result_dir == template)
+            # The template is what the batch reads; it is not run over.
+            jobs = [job for job in jobs if job.result_dir != template]
+            if not jobs:
+                continue
+            movie = _Movie(
+                image_path, skipped, masked=has_mask(result_dir), is_template=result_dir.name == template.name
+            )
             painted = set(mask_class_names(result_dir))
             for job in jobs:
                 output = _Output(job, has_bundle=has_result(job.result_dir))

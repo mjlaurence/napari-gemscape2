@@ -77,10 +77,18 @@ region of each of its region names are run, within those regions alone
 (`batch.movie_mask`), and movies already analyzed with the template's
 settings are left alone (see `widgets/batch_dialog.py`). Those runs
 write to a results folder per region (`results/<region>/<movie>/`), not
-to the rows' own bundles. A row without a bundle of its own follows them
-instead (`ExperimentEntry.region_results`): its dot is green once every
-region painted on the movie has been analyzed, orange while only some
-have, and its tooltip lists each region.
+to the rows' own bundles.
+
+A movie run here with "restrict to regions" on is saved the same way
+(`_session_outputs`): one bundle per region name, each in that region's
+folder, where a batch within that region would put it -- so a region's
+results sit together however they were made. A row without a bundle of
+its own follows them (`ExperimentEntry.region_results`): its dot is
+green once every region painted on the movie has been analyzed, orange
+while only some have, and its tooltip lists each region. Selecting it
+shows one region's bundle; "Results shown" (`bundle_picker`) picks
+which, and that bundle is what the diffusion widget saves to and what
+"Batch from this movie…" takes as its template.
 
 Runs write **nothing** until "Save results" is pressed
 (`_save_result`). The filter histograms on both tabs are the reason:
@@ -121,6 +129,7 @@ from qtpy.QtCore import QModelIndex, QObject, QRect, QSize, Qt, QTimer, Signal
 from qtpy.QtGui import QColor, QFontMetrics, QPainter, QPen
 from qtpy.QtWidgets import (
     QAbstractItemView,
+    QComboBox,
     QFileDialog,
     QLabel,
     QListWidget,
@@ -141,7 +150,15 @@ from qtpy.QtWidgets import (
 )
 
 from napari_gemscape2 import units
-from napari_gemscape2.batch import RegionResult, region_results, template_region_classes, write_batch_config
+from napari_gemscape2.batch import (
+    RegionResult,
+    region_folders,
+    region_params,
+    region_results,
+    split_by_region,
+    template_region_classes,
+    write_batch_config,
+)
 from napari_gemscape2.results import (
     build_manifest,
     result_dir_for,
@@ -151,6 +168,7 @@ from napari_gemscape2.results import (
     mask_is_stale,
     package_provenance,
     load_manifest,
+    result_class_names,
     save_mask,
     write_detection_result,
     write_result,
@@ -171,7 +189,7 @@ from napari_gemscape2.pipeline import (
     track_features_df,
     track_metrics_df,
 )
-from napari_gemscape2.regions import Regions, label_points
+from napari_gemscape2.regions import Regions, label_points, present_labels
 from napari_gemscape2.viewer import (
     ImageDisplay,
     ResultDisplay,
@@ -251,10 +269,11 @@ class ExperimentEntry:
     # True while its results were made with a mask other than the one
     # saved now (`results.mask_is_stale`) -- the glyph turns amber.
     mask_stale: bool = False
-    # What a batch from a template analyzed within regions has written for
-    # each region painted in this movie's mask (`batch.region_results`):
-    # those bundles are in the regions' own results folders, not in
-    # `result_dir`, so `status` knows nothing of them.
+    # What runs within regions (this movie's own, or a batch's) have
+    # written for each region painted in its mask
+    # (`batch.region_results`): those bundles are in the regions' own
+    # results folders, not in `result_dir`, so `status` knows nothing of
+    # them.
     region_results: list[RegionResult] = field(default_factory=list)
 
     def refresh_mask_state(self) -> None:
@@ -262,25 +281,45 @@ class ExperimentEntry:
         self.region_results = region_results(self.result_dir)
         self.mask_stale = mask_is_stale(self.result_dir) or any(r.stale for r in self.region_results)
 
+    def bundles(self) -> list[tuple[str, Path]]:
+        """The movie's saved bundles as `(name, folder)`, the one its row
+        shows first first: one per region analyzed, in that region's
+        results folder, then the row's own -- a run over the whole field,
+        or one saved before results within regions went to the regions'
+        folders."""
+        found = [(r.region, r.result_dir) for r in self.region_results if r.analyzed]
+        if has_result(self.result_dir):
+            name = "all regions together" if result_class_names(self.result_dir) else "whole field"
+            found.append((name, self.result_dir))
+        return found
+
+    def bundle_is_stale(self, bundle_dir: Path) -> bool:
+        """Whether the mask was edited since the results in `bundle_dir`
+        (one of `bundles`) were made."""
+        for r in self.region_results:
+            if r.result_dir == bundle_dir:
+                return r.stale
+        return mask_is_stale(bundle_dir)
+
     @property
     def regions_analyzed(self) -> Optional[bool]:
-        """True when a batch has analyzed every region painted in the
-        mask, False when it has analyzed some of them, None when it has
-        analyzed none (or nothing is painted)."""
+        """True when every region painted in the mask has been analyzed,
+        False when some of them have, None when none has (or nothing is
+        painted)."""
         done = [r.analyzed for r in self.region_results]
         return all(done) if any(done) else None
 
     def dot_color(self) -> QColor:
         """The row's status dot. A movie with a bundle of its own is
-        complete; one without, but with regions a batch has analyzed, is
-        complete when every painted region is, and partial otherwise."""
+        complete; one without, but with regions analyzed, is complete
+        when every painted region is, and partial otherwise."""
         if self.status is Status.UNTOUCHED and self.regions_analyzed is not None:
             return STATUS_COLORS[Status.COMPLETE] if self.regions_analyzed else PARTIAL_COLOR
         return STATUS_COLORS[self.status]
 
     def count_text(self) -> str:
-        """What follows the file name: the tracks saved, or how far a
-        batch within regions has got."""
+        """What follows the file name: the tracks saved, or how many of
+        its regions have been analyzed."""
         if self.status is Status.COMPLETE:
             return f"{self.n_tracks} tracks" if self.n_tracks is not None else ""
         if self.status is Status.SKIP or self.regions_analyzed is None:
@@ -292,7 +331,7 @@ class ExperimentEntry:
         return f"{n_tracks} tracks in {len(done)} region{'s' if len(done) != 1 else ''}"
 
     def region_lines(self) -> list[str]:
-        """One line per painted region for the row's tooltip, once a batch has analyzed any."""
+        """One line per painted region for the row's tooltip, once any has been analyzed."""
         if self.regions_analyzed is None:
             return []
 
@@ -333,8 +372,8 @@ class ExperimentItemDelegate(QStyledItemDelegate):
     mask glyph at the right edge for a movie with saved regions -- amber,
     and hollow if the mask was erased, when its results are out of date.
 
-    The dot is green for a movie with a saved bundle. A movie a batch
-    analyzed within its regions has no bundle of its own
+    The dot is green for a movie with a saved bundle. A movie analyzed
+    within its regions has no bundle of its own
     (`ExperimentEntry.region_results`): its dot is green once every
     region painted on it is analyzed, and orange while only some are."""
 
@@ -587,6 +626,13 @@ class ExperimentListWidget(QWidget):
         # The last row load that landed, kept so the session for that row
         # reuses the stack already in memory instead of reading it again.
         self._loaded: Optional[tuple[ExperimentItem, ImageDisplay]] = None
+        # The saved bundle on screen (one of the row's
+        # `ExperimentEntry.bundles`), None for a row showing its raw
+        # image; the one a load was asked to show, if any; and a line for
+        # the save status once that load lands (`_show_bundle`).
+        self._shown_bundle: Optional[Path] = None
+        self._pending_bundle: Optional[Path] = None
+        self._load_note: Optional[str] = None
         self.setAcceptDrops(True)
 
         header = QLabel(_ExperimentListView.KEYBINDINGS)
@@ -611,6 +657,23 @@ class ExperimentListWidget(QWidget):
         button_row = QHBoxLayout()
         button_row.addWidget(self.open_button)
         button_row.addWidget(self.batch_button)
+        # Which of the row's saved bundles is on screen: a movie analyzed
+        # within regions has one per region, each in that region's results
+        # folder. Shown only for such a row.
+        self.bundle_picker = QComboBox()
+        self.bundle_picker.setToolTip(
+            "A movie analyzed within regions has one results bundle per region, in\n"
+            "that region's folder (results/<region>/<movie>/). This picks the one on\n"
+            "screen: the one the diffusion analysis is saved to, and the template of\n"
+            "\"Batch from this movie…\"."
+        )
+        self.bundle_picker.activated.connect(self._on_bundle_picked)
+        self.bundle_row = QWidget()
+        bundle_layout = QHBoxLayout(self.bundle_row)
+        bundle_layout.setContentsMargins(0, 0, 0, 0)
+        bundle_layout.addWidget(QLabel("Results shown:"))
+        bundle_layout.addWidget(self.bundle_picker, 1)
+        self.bundle_row.setVisible(False)
         # The running batch: its plan, cancel flag and one line per movie
         # (shown when it ends). `self._worker` holds the worker itself, so
         # everything that waits on a step run also waits on a batch.
@@ -695,6 +758,7 @@ class ExperimentListWidget(QWidget):
         bottom = QWidget()
         bottom_layout = QVBoxLayout(bottom)
         bottom_layout.setContentsMargins(0, 0, 0, 0)
+        bottom_layout.addWidget(self.bundle_row)
         bottom_layout.addWidget(params_scroll, 1)
         bottom_layout.addWidget(self.progress_label)
         bottom_layout.addWidget(self.progress_bar)
@@ -725,7 +789,8 @@ class ExperimentListWidget(QWidget):
         if self._worker is not None:
             self.progress_label.setText("a run is in progress -- wait for it to finish")
             return
-        if item is None or not has_result(item.entry.result_dir):
+        template = self._current_bundle(item)
+        if template is None:
             QMessageBox.information(
                 self,
                 "Batch from this movie",
@@ -736,10 +801,10 @@ class ExperimentListWidget(QWidget):
         # The rows left earlier saved theirs on the way out; this one may
         # still have an edit waiting on `_mask_save`.
         self._autosave_regions(item)
-        template = item.entry.result_dir
-        # A template analyzed within regions is run again with the others:
-        # each region's results go into that region's own folder, and the
-        # template's are not there yet (see `widgets/batch_dialog.py`).
+        # A template analyzed within regions has its own movie listed with
+        # the others: a region of the template that this bundle is not the
+        # movie's results for still needs running (the dialog leaves the
+        # template bundle itself out, see `widgets/batch_dialog.py`).
         with_template = bool(template_region_classes(template))
         entries = [
             (other.entry.image_path, other.entry.result_dir, other.entry.status is Status.SKIP)
@@ -877,6 +942,7 @@ class ExperimentListWidget(QWidget):
     def _end_batch(self) -> None:
         self._finish_step_worker()
         self._set_batch_running(False)
+        self._sync_bundle_picker()
         self._batch_plan = None
 
     def _open_folder_dialog(self) -> None:
@@ -920,6 +986,18 @@ class ExperimentListWidget(QWidget):
                 return
         self._autosave_regions(_previous)
         self._drop_session()
+        self._reset_panels()
+        self.params_panel.set_next_movie_enabled(self.list_view.row(current) < self.list_view.count() - 1)
+        self.list_view.viewport().update()
+
+        # Blank the viewer now rather than when the load lands: until then
+        # the previous row's layers would sit there looking like this one's.
+        self.viewer.layers.clear()
+        self._request_item_load(current)
+
+    def _reset_panels(self) -> None:
+        """Clear what the params tabs say about the session just dropped,
+        ahead of a row (or another of its bundles) being loaded."""
         self.params_panel.set_detect_status("")
         self.params_panel.set_track_status("")
         self.params_panel.set_save_status("")
@@ -938,16 +1016,64 @@ class ExperimentListWidget(QWidget):
         # screen is worse than none.
         self.params_panel.set_image_metadata(None)
         self.params_panel.set_stack_shape(None)
-        self.params_panel.set_next_movie_enabled(self.list_view.row(current) < self.list_view.count() - 1)
         # A new movie starts at the beginning. `_adopt_bundle_session`
         # leafs on from here when the row already has a saved bundle.
         self.params_panel.show_tab("Detect", "Detect")
-        self.list_view.viewport().update()
 
-        # Blank the viewer now rather than when the load lands: until then
-        # the previous row's layers would sit there looking like this one's.
-        self.viewer.layers.clear()
-        self._request_item_load(current)
+    # -- Which of the row's bundles is on screen --
+
+    def _current_bundle(self, item: Optional[ExperimentItem]) -> Optional[Path]:
+        """The saved bundle `item` stands for right now: the one on
+        screen when it is the row shown, else the one it would show
+        first. None for a movie with no results."""
+        if item is None:
+            return None
+        folders = [folder for _name, folder in item.entry.bundles()]
+        if item is self.list_view.currentItem() and self._shown_bundle in folders:
+            return self._shown_bundle
+        return folders[0] if folders else None
+
+    def _sync_bundle_picker(self) -> None:
+        """List the current row's bundles in the picker, with the one on
+        screen picked. Hidden for a movie with none in a region's folder,
+        which has at most the one bundle."""
+        item = self.list_view.currentItem()
+        bundles = item.entry.bundles() if item is not None else []
+        picker = self.bundle_picker
+        picker.blockSignals(True)
+        picker.clear()
+        for name, folder in bundles:
+            picker.addItem(name, folder)
+            picker.setItemData(picker.count() - 1, str(folder), Qt.ItemDataRole.ToolTipRole)
+        folders = [folder for _name, folder in bundles]
+        picker.setCurrentIndex(folders.index(self._shown_bundle) if self._shown_bundle in folders else -1)
+        picker.blockSignals(False)
+        in_region_folder = item is not None and any(r.analyzed for r in item.entry.region_results)
+        self.bundle_row.setVisible(in_region_folder)
+
+    def _on_bundle_picked(self, index: int) -> None:
+        item = self.list_view.currentItem()
+        folder = self.bundle_picker.itemData(index)
+        if item is None or folder is None or folder == self._shown_bundle:
+            return
+        if self._worker is not None:
+            self.progress_label.setText("a run is in progress -- wait for it to finish")
+        elif self._confirm_leave_session():
+            self._show_bundle(item, folder)
+            return
+        # Staying where it is.
+        self._sync_bundle_picker()
+
+    def _show_bundle(self, item: ExperimentItem, bundle_dir: Path, note: Optional[str] = None) -> None:
+        """Show `bundle_dir`, one of the bundles of `item` (the current
+        row), in place of what is on screen. `note` goes on the save
+        status once it is up. The image stays up meanwhile, so its
+        contrast carries over (`viewer.show_image`)."""
+        self._autosave_regions(item)
+        self._drop_session()
+        self._reset_panels()
+        self._request_item_load(item, bundle_dir)
+        self._load_note = note
 
     def _open_next_item(self) -> None:
         """"Next movie": select the row after the current one. The
@@ -1054,12 +1180,18 @@ class ExperimentListWidget(QWidget):
 
     # -- Showing a row (off the GUI thread) --
 
-    def _request_item_load(self, item: ExperimentItem) -> None:
+    def _request_item_load(self, item: ExperimentItem, bundle_dir: Optional[Path] = None) -> None:
         """Show `item`'s bundle, or its raw image if it has none, once the
-        row has been sat on briefly (`_load_timer`)."""
+        row has been sat on briefly (`_load_timer`). `bundle_dir` asks for
+        one of its bundles in particular (`ExperimentEntry.bundles`);
+        without it, the first."""
         self._load_generation += 1
         self._pending_load_item = item
+        self._pending_bundle = bundle_dir
+        self._load_note = None
         self._loaded = None
+        self._shown_bundle = None
+        self._sync_bundle_picker()
         self._load_timer.start()
 
     def _start_item_load(self) -> None:
@@ -1070,7 +1202,9 @@ class ExperimentListWidget(QWidget):
         entry = item.entry
         self._loading_text = f"loading {entry.image_path.name}…"
         self.progress_label.setText(self._loading_text)
-        worker = _load_item_worker(entry.image_path, entry.result_dir)
+        folders = [folder for _name, folder in entry.bundles()]
+        bundle_dir = self._pending_bundle if self._pending_bundle in folders else (folders[0] if folders else None)
+        worker = _load_item_worker(entry.image_path, bundle_dir, entry.result_dir)
         worker.returned.connect(
             lambda loaded, item=item, g=generation: self._on_item_loaded(item, g, loaded)
         )
@@ -1096,6 +1230,8 @@ class ExperimentListWidget(QWidget):
             loaded, saved_mask = loaded
         image = loaded.image if isinstance(loaded, ResultDisplay) else loaded
         self._loaded = (item, image)
+        self._shown_bundle = loaded.bundle_dir if isinstance(loaded, ResultDisplay) else None
+        self._sync_bundle_picker()
         self.params_panel.set_stack_shape(image.image.shape)
         # What the file says about itself, shown on selection rather than
         # only discovered when a run fails on it -- see
@@ -1105,6 +1241,8 @@ class ExperimentListWidget(QWidget):
             show_result(self.viewer, loaded)
             self._restore_filters_from_bundle(loaded)
             self._adopt_bundle_session(item, loaded)
+            if self._load_note:
+                self.params_panel.set_save_status(self._load_note, level="ok")
         else:
             show_image(self.viewer, loaded)
             labels, regions = saved_mask
@@ -1151,7 +1289,7 @@ class ExperimentListWidget(QWidget):
             self._pick_regions_layer(REGIONS_LAYER_NAME)
 
         n_points = session.points_df.height
-        if item.entry.mask_stale:
+        if item.entry.bundle_is_stale(loaded.bundle_dir):
             self.params_panel.set_detect_status(
                 f"{n_points} points from the saved bundle, made with an earlier mask"
                 " — Detect again to apply the mask as it is now",
@@ -1231,6 +1369,13 @@ class ExperimentListWidget(QWidget):
             # rather than clearing it away.
             layer = add_image_layer(self.viewer, session.image, item.entry.image_path.stem)
             self.viewer.layers.move(self.viewer.layers.index(layer), 0)
+            # The row is loaded now, by this session: without it, nothing
+            # painted or renamed on it was ever saved (`_autosave_regions`
+            # only saves the row that is loaded).
+            self._loaded = (
+                item,
+                ImageDisplay(item.entry.image_path, session.image, session.metadata, tuple(layer.contrast_limits)),
+            )
         self._session = session
         self._session_item = item
         # The session is what the stages actually run with, so the banner
@@ -1792,7 +1937,7 @@ class ExperimentListWidget(QWidget):
         metadata = layer_units_metadata(
             session.pixel_size_um if session is not None else None,
             session.dt_s if session is not None else None,
-            self._session_item.entry.result_dir if self._session_item is not None else None,
+            self._session_bundle_dir(),
             session.exposure_s if session is not None else None,
         )
         # What each `region` label on the layers' rows is (see
@@ -1889,11 +2034,138 @@ class ExperimentListWidget(QWidget):
 
     # -- Finalize (explicit save) --
 
+    def _session_outputs(
+        self, entry: ExperimentEntry, session: PipelineSession, tracks_df: Optional[pl.DataFrame]
+    ) -> list[tuple[Optional[str], Path, pl.DataFrame, Optional[pl.DataFrame], Optional[np.ndarray], Optional[Regions]]]:
+        """What a save of `session` writes, as `(region, result_dir,
+        points, tracks, labels, regions)` per bundle. A run over the whole
+        field is one bundle, the row's own (`region` None). A run
+        restricted to regions is one per region name, holding that
+        region's detections and tracks alone, in the region's results
+        folder (`results/<region>/<movie>/`) -- where a batch within that
+        region puts it (`batch.split_by_region`, `batch.region_results_root`).
+        `tracks_df` (None for a save of the detections alone) is the
+        tracks to write. Raises ValueError for two region names that would
+        share a folder."""
+        if session.labels is not None and session.regions is not None:
+            parts = split_by_region(session.points_df, tracks_df, session.labels, session.regions)
+            if parts:
+                folders = region_folders([name for name, *_rest in parts])
+                root = entry.result_dir.parent
+                return [
+                    (name, root / folders[name] / entry.result_dir.name, *rest) for name, *rest in parts
+                ]
+        return [(None, entry.result_dir, session.points_df, tracks_df, session.labels, session.regions)]
+
+    def _session_bundle_dir(self) -> Optional[Path]:
+        """The bundle the session's layers belong to, which is where the
+        diffusion widget saves their analysis: the one a save of the
+        session writes (`_session_outputs`). None while that is several --
+        one per region, each shown on its own once saved."""
+        session, item = self._session, self._session_item
+        if session is None or item is None:
+            return None
+        if session.labels is None or session.regions is None:
+            return item.entry.result_dir
+        names = split_region_names(session.labels, session.regions)
+        if not names:
+            return item.entry.result_dir
+        if len(names) > 1:
+            return None
+        try:
+            folder = region_folders(names)[names[0]]
+        except ValueError:
+            return None
+        return item.entry.result_dir.parent / folder / item.entry.result_dir.name
+
+    def _write_session(
+        self, entry: ExperimentEntry, session: PipelineSession, tracks_df: Optional[pl.DataFrame]
+    ) -> list[tuple[Optional[str], Path, int, Optional[int]]]:
+        """Write the bundles of `session` (`_session_outputs`), with
+        `tracks_df` as their tracks, or the detections alone when it is
+        None. Returns `(region, result_dir, n_points, n_tracks)` for each
+        one written."""
+        outputs = self._session_outputs(entry, session, tracks_df)
+        params = session_manifest_extra(session)
+        packages = _package_provenance()
+        written = []
+        for region, result_dir, points, tracks, labels, regions in outputs:
+            # n_tracks comes off the session's unfiltered table; the bundle
+            # is getting the filtered one (and, of a region, its share). A
+            # save of the detections removes the tracks, so it claims none.
+            n_tracks = None
+            if tracks is not None:
+                n_tracks = tracks["track_id"].n_unique() if tracks.height else 0
+            if region is None:
+                own = {**params, "n_tracks": n_tracks}
+            else:
+                own = region_params(
+                    params, region, n_points=points.height, n_tracks=n_tracks, alone=len(outputs) == 1
+                )
+            manifest = build_manifest(
+                result_id=result_dir.name,
+                source_image_path=entry.image_path,
+                params=own,
+                packages=packages,
+            )
+            if tracks is None:
+                write_detection_result(result_dir, points, manifest, labels=labels, regions=regions)
+            else:
+                write_result(result_dir, points, tracks, manifest, labels=labels, regions=regions)
+            written.append((region, result_dir, points.height, n_tracks))
+        return written
+
+    def _after_save(
+        self, item: ExperimentItem, session: PipelineSession, written: list, what: str
+    ) -> str:
+        """Bring the row up to date with the bundles just `written`
+        (`_write_session`) and return the line that says where they went
+        (`what` names what was counted: "tracks" or "detections")."""
+        entry = item.entry
+        count = 3 if what == "tracks" else 2
+        if written[0][0] is None:
+            item.set_status(Status.COMPLETE, n_tracks=written[0][3])
+        self._autosave_regions(item)
+        if written[0][0] is not None and not has_mask(entry.result_dir):
+            # The run was within regions that are not the movie's saved
+            # mask ("restrict to regions" switched off since): keep them,
+            # so the row follows the bundles just written.
+            save_mask(entry.result_dir, session.labels, session.regions)
+        entry.refresh_mask_state()
+        self.list_view.viewport().update()
+        root = entry.result_dir.parent
+        if len(written) == 1:
+            _region, result_dir, *_counts = written[0]
+            return f"saved {written[0][count]} {what} → {result_dir.relative_to(root).as_posix()}"
+        return "saved " + ", ".join(
+            f"{row[count]} {what} → {row[1].parent.name}/" for row in written
+        )
+
+    def _show_saved(self, item: ExperimentItem, written: list, note: str, **promote) -> None:
+        """Put what was just saved on screen, if `item` is still the row
+        shown. One bundle is the session as it stands: its preview layers
+        take their final names. Several (one per region) can't be -- each
+        is a bundle of its own, with its own analysis -- so the first is
+        loaded in the session's place, and "Results shown" has the rest."""
+        if self.list_view.currentItem() is not item:
+            return
+        if len(written) == 1:
+            self._shown_bundle = written[0][1]
+            self._promote_preview_layers(**promote)
+            self._sync_bundle_picker()
+        else:
+            self._show_bundle(
+                item, written[0][1], f"{note} — showing {written[0][0]!r}; \"Results shown\" picks another"
+            )
+
     def _save_result(self, item: Optional[ExperimentItem] = None) -> bool:
-        """Write the bundle for the stepwise session of `item` (default: the
-        current row): every detection in points.parquet, the tracks that
-        pass the Track tab's cuts in tracks.parquet, and both filter specs
-        in manifest.json. Returns whether it was written.
+        """Write the results of the stepwise session of `item` (default:
+        the current row): every detection in points.parquet, the tracks
+        that pass the Track tab's cuts in tracks.parquet, and both filter
+        specs in manifest.json. A run over the whole field is the row's
+        own bundle; a run restricted to regions is one bundle per region
+        name, in that region's results folder (`_session_outputs`).
+        Returns whether it was written.
 
         Explicit rather than automatic on a finished track run, so the
         filters can be tuned against a linked result before it's committed
@@ -1929,52 +2201,32 @@ class ExperimentListWidget(QWidget):
         session.track_filters_used = self.params_panel.get_track_filters() or None
         session.point_filters_used = self.params_panel.get_point_filters() or None
 
-        entry = item.entry
-        manifest_params = session_manifest_extra(session)
-        # n_tracks comes off the session's unfiltered table; the bundle is
-        # getting the filtered one, so correct it before it's written.
-        manifest_params["n_tracks"] = tracks_df["track_id"].n_unique()
-        manifest = build_manifest(
-            result_id=entry.result_dir.name,
-            source_image_path=entry.image_path,
-            params=manifest_params,
-            packages=_package_provenance(),
-        )
         try:
-            write_result(
-                entry.result_dir, session.points_df, tracks_df, manifest,
-                labels=session.labels, regions=session.regions,
-            )
+            written = self._write_session(item.entry, session, tracks_df)
         except Exception as exc:
             self.params_panel.set_save_status(f"error: {exc}", level="error")
             return False
 
-        n_tracks = manifest_params["n_tracks"]
-        item.set_status(Status.COMPLETE, n_tracks=n_tracks)
         item.entry.has_unsaved_session = False
-        self._autosave_regions(item)
-        item.entry.refresh_mask_state()
-        self.list_view.viewport().update()
-        self.params_panel.set_save_status(
-            f"saved {n_tracks} tracks → {entry.result_dir.name}", level="ok"
-        )
+        note = self._after_save(item, session, written, "tracks")
+        self.params_panel.set_save_status(note, level="ok")
         # This bundle's points.parquet is now exactly what a "Save
         # detections" would write anyway -- disabled so pressing it
         # afterwards, unchanged, can't delete the tracks.parquet just
         # written (`write_detection_result` always removes it).
         self.params_panel.set_detect_save_enabled(False)
-
-        if self.list_view.currentItem() is item:
-            self._promote_preview_layers()
+        self._show_saved(item, written, note)
         return True
 
     def _save_detection_result(self, item: Optional[ExperimentItem] = None) -> bool:
         """Write points.parquet + manifest.json alone for the stepwise
         session of `item` (default: the current row) -- the Detect tab's
         own save, usable as soon as detect has run, independent of whether
-        tracking has too. Returns whether it was written.
+        tracking has too. They go where `_save_result` would put them: the
+        row's own bundle, or one per region. Returns whether it was
+        written.
 
-        Removes any tracks.parquet this bundle already had
+        Removes any tracks.parquet a bundle already had
         (`results.write_detection_result`): those tracks were linked from
         whatever points.parquet said before this call, and points.parquet
         just changed under it. Use "Save results" (`_save_result`) once
@@ -1991,40 +2243,24 @@ class ExperimentListWidget(QWidget):
         session.point_filters_used = self.params_panel.get_point_filters() or None
         self._take_region_names(session)
 
-        entry = item.entry
-        manifest_params = session_manifest_extra(session)
-        # This save doesn't touch tracks (and removes any it previously
-        # had), so the manifest shouldn't claim a track count either.
-        manifest_params["n_tracks"] = None
-        manifest = build_manifest(
-            result_id=entry.result_dir.name,
-            source_image_path=entry.image_path,
-            params=manifest_params,
-            packages=_package_provenance(),
-        )
         try:
-            write_detection_result(
-                entry.result_dir, session.points_df, manifest,
-                labels=session.labels, regions=session.regions,
-            )
+            written = self._write_session(item.entry, session, None)
         except Exception as exc:
             self.params_panel.set_detect_save_status(f"error: {exc}", level="error")
             return False
 
-        n_points = session.points_df.height
-        item.set_status(Status.COMPLETE, n_tracks=None)
-        self._autosave_regions(item)
-        item.entry.refresh_mask_state()
         # An unsaved link result, if any, is still unsaved -- only the
         # detections just got written.
-        item.entry.has_unsaved_session = session.tracks_df is not None and session.tracks_df.height > 0
-        self.list_view.viewport().update()
-        self.params_panel.set_detect_save_status(
-            f"saved {n_points} detections → {entry.result_dir.name}", level="ok"
-        )
-
-        if self.list_view.currentItem() is item:
-            self._promote_preview_layers(tracks=False)
+        still_unsaved = session.tracks_df is not None and session.tracks_df.height > 0
+        item.entry.has_unsaved_session = still_unsaved
+        note = self._after_save(item, session, written, "detections")
+        self.params_panel.set_detect_save_status(note, level="ok")
+        if len(written) == 1 or not still_unsaved:
+            self._show_saved(item, written, note, tracks=False)
+        else:
+            # Several bundles, and tracks not saved yet: the session stays
+            # up for them rather than give way to one region's bundle.
+            self._sync_bundle_picker()
         return True
 
     def _promote_preview_layers(self, *, points: bool = True, tracks: bool = True) -> None:
@@ -2116,6 +2352,14 @@ class ExperimentListWidget(QWidget):
         )
 
 
+def split_region_names(labels: np.ndarray, regions: Regions) -> list[str]:
+    """The region names a save of results within `labels` writes a bundle
+    for (`batch.split_by_region`): those of the labels painted, in label
+    order."""
+    painted = set(present_labels(labels))
+    return list(dict.fromkeys(r.class_ for label, r in sorted(regions.table.items()) if label in painted))
+
+
 def _filter_spec(recorded: Optional[dict]) -> Optional[dict]:
     """A manifest's `{column: [lo, hi]}` back as `{column: (lo, hi)}` --
     JSON has no tuples, and `pipeline.FilterSpec` is written in them. A
@@ -2143,13 +2387,14 @@ def _debounce_timer(parent: QObject, slot: Callable[[], None], msec: int = 40) -
 # included), so `ignore_errors` keeps napari from also re-raising the error
 # as an unhandled exception.
 @thread_worker(start_thread=False, ignore_errors=True)
-def _load_item_worker(image_path: Path, result_dir: Path):
-    """A row's saved bundle if it has one, else its raw image and any mask
-    saved for it (`(labels, regions)`, both None without) -- read off the
-    GUI thread, shown by `ExperimentListWidget._on_item_loaded`."""
-    if has_result(result_dir):
-        return load_result_display(result_dir)
-    return load_image_display(image_path), load_mask(result_dir)
+def _load_item_worker(image_path: Path, bundle_dir: Optional[Path], mask_dir: Path):
+    """A row's saved bundle `bundle_dir`, or without one its raw image and
+    any mask saved for it (`(labels, regions)`, both None without) -- read
+    off the GUI thread, shown by `ExperimentListWidget._on_item_loaded`.
+    The movie's mask is in `mask_dir`, the row's own result folder."""
+    if bundle_dir is not None:
+        return load_result_display(bundle_dir, mask_dir)
+    return load_image_display(image_path), load_mask(mask_dir)
 
 
 @thread_worker(start_thread=False, ignore_errors=True)

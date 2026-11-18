@@ -152,9 +152,29 @@ the mask is edited after that -- repainted, renamed, or erased -- the glyph turn
 amber, and the batch dialog ticks that movie to be run again. So you can also
 batch first, then mask the movies that need it and batch again.
 
-That is a batch from a template analyzed over the whole field. A template
-analyzed with "restrict to regions" on asks more of the movies, and runs each of
-its region names on its own. A movie is run for a region only if a region of
+**Results within regions go into a folder named after the region.** A movie
+run on its own with "restrict to regions" on is saved as one bundle per region
+name, each in that region's results folder (`results/<region>/<movie>/`, see the
+tree below) -- not in `results/<movie>/`, which then holds only the movie's
+mask. With a "cell body" and a "primary dendrite" painted, *Save results* writes
+`results/cell body/<movie>/` with the cell body's detections and tracks and
+`results/primary dendrite/<movie>/` with the dendrite's; two regions of one name
+share that name's bundle. A movie run over the whole field is saved to
+`results/<movie>/` as before.
+
+Each region's bundle is a bundle of its own, with its own diffusion analysis.
+One is on screen at a time: **Results shown**, under the movie list, picks which
+(it appears for a movie with results in a region folder). The bundle shown is
+the one the diffusion widget's *Save analysis* writes to, and the template of
+*Batch from this movie…*. Right after a save of several regions the first one is
+shown; with one region painted, nothing changes on screen. Running Detect again
+covers every region painted, whichever bundle is shown, and saving then rewrites
+each region's bundle. A bundle saved to `results/<movie>/` with several regions
+in it, before this layout, is still listed there as "all regions together".
+
+A batch from a template analyzed over the whole field is as described above. A
+template analyzed with "restrict to regions" on asks more of the movies, and
+runs each of its region names on its own. A movie is run for a region only if a region of
 that name is painted in its own mask, and is detected, tracked and analyzed
 within that region alone; anything else painted on it is left out of that run.
 Names must match exactly. Each region's bundles go into a results folder named
@@ -164,17 +184,20 @@ after it, one bundle per movie:
 results/
     movie_1/                 the movie's mask, as painted (mask.tif, mask.json)
     cell body/
-        movie_1/             movie_1 within its "cell body"
+        movie_1/             movie_1 within its "cell body" (run on its own, or by a batch)
         movie_2/
         batch_<template>.toml
     primary dendrite/
         movie_1/             movie_1 within its "primary dendrite"
 ```
 
-So a template with a "cell body" and a "primary dendrite" gives a movie that has
-both two bundles, and one that has only a cell body one. Movies with none of the
-regions are listed greyed out in the batch dialog, with what they lack. The
-template's own movie is run with the rest, so each region folder holds it too.
+A template is one bundle, so normally one region: batching a movie's "cell body"
+bundle runs the cell body of every movie that has one, and its "primary
+dendrite" is a second batch, from that bundle (pick it under *Results shown*).
+The template itself is never run by its own batch. Movies without the region
+are listed greyed out in the batch dialog, with what they lack. (A template
+holding several regions, from before each had its own folder, runs each of them
+and gives a movie that has both two bundles.)
 A character a folder name can't hold (`/`, `:`, ...) becomes `_`. Each region
 folder is a results folder like any other: `gemscape2 view "results/cell
 body/movie_1"` opens one of its bundles, and the config written into it re-runs
@@ -188,7 +211,8 @@ dendrite" painted, batched from a template that only had a cell body, stays
 orange until the dendrite is run too. The row reads "1 of 2 regions analyzed"
 (or the tracks found, once all are), its tooltip lists each region, and the mask
 glyph turns amber when a region was repainted after its results were made.
-Selecting such a row still shows the movie and its mask, not a region's tracks.
+Selecting such a row shows the first region analyzed, and *Results shown* the
+others.
 
 Reopening a row that already has a bundle resumes it: the saved points are the
 session's detections, so Track links them without re-running detect, and the
@@ -377,11 +401,13 @@ run them again anyway. A movie with results that are not up to date (other
 settings, or another mask) is marked so and left for you to tick, since detect +
 track replaces what it has.
 
-If the template was analyzed with "restrict to regions" on, a movie is run once
-per region of the template it has painted, within that region alone, and the
+If the template was analyzed with "restrict to regions" on, a movie is run
+within the template's region alone, if it has one of that name painted, and the
 results go to `results/<region name>/<movie>/` -- "cell body" results in a
-`cell body` folder, "primary dendrite" results in a `primary dendrite` folder
-(see Regions above). Each region folder gets its own `batch_<template>.toml`.
+`cell body` folder, "primary dendrite" results in a `primary dendrite` folder,
+beside the template's own, which is saved there too (see Regions above). The
+template is the bundle under *Results shown*. Each region folder gets its own
+`batch_<template>.toml`.
 
 Headless batch run (see `pyproject.toml`'s `[project.scripts]` entry `gemscape2`):
 
@@ -476,8 +502,10 @@ alpha_D_tau_ref_s = 0.1
 # decades, likelihood points per D cell.
 alpha_D_grid = { n_alpha = 99, alpha_group = 3, d_log10_D = 0.05, cell_points = 4 }
 # Also find spatial classes of D among the tracks that pass (a template saved
-# with them sets it). The number of classes is each movie's suggested one
-# unless set here; the pattern test shuffles the positions spatial_shuffles times.
+# with them sets it). The number of classes is the template's if it was set
+# there (the Spatial tab's *classes*), else each movie's suggested one; set it
+# here to override (0: each movie's suggested one). The pattern test shuffles
+# the positions spatial_shuffles times.
 spatial = true
 # spatial_n_classes = 2
 spatial_shuffles = 99
@@ -728,7 +756,9 @@ of another movie it matches, is yours to judge from its populations.
 - **Run** fits 1 to 4 classes. *classes* picks how many to use: by default the
   suggested number, the last whose gain clears 0.02 nats per track, counting up.
   **Number of classes** plots the score against the number of classes, with
-  that threshold, so the elbow can be read and picked instead.
+  that threshold, so the elbow can be read and picked instead. A number picked
+  here is saved with the analysis, and a batch from this movie uses it for every
+  movie; left on the suggested number, each movie takes its own.
 - The run tests for a spatial pattern: the tracks' positions are shuffled 99
   times and refitted, and the neighbours' gain on the real arrangement is
   compared with theirs (p down to 0.01). Without a pattern the classes are an

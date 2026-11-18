@@ -22,6 +22,14 @@ layer's undo history -- and drops its row. A label painted any other way
 renamed in its row. Names may repeat: each label is still its own
 region, and a name pools them as one class.
 
+A layer given a name of its own in napari's layer list ("cell body") names
+its regions too (`name_default_regions`): every region still carrying its
+`region <label>` placeholder takes the layer's name, now and as it is
+painted. Renaming the layer used to leave the regions as "region 1", which
+is the name a batch, and its results folder, then went by. A name typed in
+the table always wins; the layer's own default names ("regions",
+"Labels") name nothing.
+
 Like `params_panel`, this stays viewer-agnostic: `ExperimentListWidget`
 fills the layer picker (`set_layer_choices`), creates new layers on
 `newLayerRequested`, and hands the chosen layer back with `set_layer`.
@@ -31,6 +39,7 @@ renamed -- so it can save the movie's mask.
 
 from __future__ import annotations
 
+import re
 from typing import Optional
 
 import numpy as np
@@ -52,6 +61,33 @@ from qtpy.QtWidgets import (
 from napari_gemscape2.regions import Region, Regions, default_class, present_labels, sync_table
 
 METADATA_KEY = "regions"
+
+
+# Names a Labels layer gets without being named: the app's ("regions", "regions 2") and napari's ("Labels",
+# "Labels [1]").
+_UNNAMED_LAYER = re.compile(r"^(regions|labels)(\s*\[?\d+\]?)?$", re.IGNORECASE)
+
+
+def layer_class_name(layer) -> Optional[str]:
+    """The region name a Labels layer's own name gives its regions, or None
+    for a layer still under a default name."""
+    name = str(getattr(layer, "name", "") or "").strip()
+    return None if not name or _UNNAMED_LAYER.match(name) else name
+
+
+def name_default_regions(layer, regions: Regions) -> bool:
+    """Give each region of `regions` (the table of `layer`) that still has
+    its `region <label>` placeholder the layer's name, if it has one of its
+    own (`layer_class_name`). Returns whether any was renamed."""
+    name = layer_class_name(layer)
+    if name is None:
+        return False
+    changed = False
+    for label, region in regions.table.items():
+        if region.class_ == default_class(label):
+            region.class_ = name
+            changed = True
+    return changed
 
 
 def layer_regions(layer) -> Regions:
@@ -176,10 +212,13 @@ class RegionsPanel(QWidget):
         return self._layer
 
     def regions(self) -> Optional[Regions]:
-        """The current layer's table, synced to what is painted."""
+        """The current layer's table, synced to what is painted, with the
+        layer's name on any region not named otherwise."""
         if self._layer is None:
             return None
-        return sync_table(np.asarray(self._layer.data), layer_regions(self._layer))
+        regions = sync_table(np.asarray(self._layer.data), layer_regions(self._layer))
+        name_default_regions(self._layer, regions)
+        return regions
 
     # -- what the host sets --
 
@@ -203,11 +242,13 @@ class RegionsPanel(QWidget):
         if self._layer is not None:
             for emitter in self._layer_emitters(self._layer):
                 emitter.disconnect(self._on_layer_painted)
+            self._layer.events.name.disconnect(self._on_layer_renamed)
         self._layer = layer
         if layer is not None:
             layer_regions(layer)
             for emitter in self._layer_emitters(layer):
                 emitter.connect(self._on_layer_painted)
+            layer.events.name.connect(self._on_layer_renamed)
         self.refresh(force=True)
 
     @staticmethod
@@ -219,6 +260,12 @@ class RegionsPanel(QWidget):
     def _on_layer_painted(self, event=None) -> None:
         self._refresh_timer.start()
         self.regionsEdited.emit()
+
+    def _on_layer_renamed(self, event=None) -> None:
+        """The layer was renamed in napari's layer list: its unnamed regions
+        take the name (`name_default_regions`, in `refresh`), and the mask
+        is saved."""
+        self.refresh()
 
     def refresh(self, force: bool = False) -> None:
         """Rebuild the table from the layer: one row per painted label,
@@ -235,10 +282,16 @@ class RegionsPanel(QWidget):
         pending = int(layer.selected_label)
         reserved = regions.table.get(pending)
         sync_table(data, regions)
+        # Whoever calls first after the layer is renamed (the host follows
+        # renames too) names the regions, so the rebuild and the save are
+        # decided here rather than in `_on_layer_renamed`.
+        renamed = name_default_regions(layer, regions)
         if reserved is not None and pending not in regions.table:
             regions.table[pending] = reserved  # reserved, not painted yet
         shown = sorted(set(present_labels(data)) | ({pending} if reserved else set()))
-        if shown == self._shown_labels and not force:
+        if renamed:
+            self.regionsEdited.emit()
+        if shown == self._shown_labels and not force and not renamed:
             return
         self._shown_labels = shown
         blocked = self.table.blockSignals(True)
@@ -311,7 +364,7 @@ class RegionsPanel(QWidget):
             return
         regions = layer_regions(layer)
         label = regions.next_label(np.asarray(layer.data))
-        regions.table[label] = Region(default_class(label))
+        regions.table[label] = Region(layer_class_name(layer) or default_class(label))
         layer.selected_label = label
         layer.mode = "paint"
         self.refresh(force=True)
