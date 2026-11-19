@@ -212,11 +212,19 @@ class RegionsPanel(QWidget):
         return self._layer
 
     def regions(self) -> Optional[Regions]:
-        """The current layer's table, synced to what is painted, with the
-        layer's name on any region not named otherwise."""
+        """A copy of the current layer's table, synced to what is painted,
+        with the layer's name on any region not named otherwise.
+
+        A copy, so the layer's own table is left as it is: syncing drops a
+        row named before anything was painted with its label (via "+"),
+        and the mask's autosave reads this between the naming and the
+        painting -- the name would be lost, the label painted afterwards
+        coming back as "region 1" while its row still showed the name."""
         if self._layer is None:
             return None
-        regions = sync_table(np.asarray(self._layer.data), layer_regions(self._layer))
+        live = layer_regions(self._layer)
+        regions = Regions(table={label: Region(region.class_) for label, region in live.table.items()})
+        sync_table(np.asarray(self._layer.data), regions)
         name_default_regions(self._layer, regions)
         return regions
 

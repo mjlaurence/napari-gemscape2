@@ -612,3 +612,39 @@ def test_a_region_renamed_reaches_the_saved_mask_even_when_work_started_before_t
     # An unnamed layer ("regions", napari's "Labels") names nothing.
     layer.name = "Labels [2]"
     assert set(panel.regions().class_names()) == {"cell body"}
+
+
+@needs_qt
+def test_a_region_named_before_it_is_painted_keeps_its_name(qtbot, tmp_path):
+    """Pressing "+", naming the new row "cell body", then painting it saves "cell body" -- even when the mask's
+    autosave runs in between, while nothing is painted with the label yet."""
+    from napari.components import ViewerModel
+    from qtpy.QtCore import Qt
+
+    from napari_gemscape2.widgets.experiment_list import ExperimentListWidget
+
+    _movie(tmp_path / "a.ome.tif", 0)
+    widget = ExperimentListWidget(ViewerModel())
+    qtbot.addWidget(widget)
+    widget.list_view.load_folder(tmp_path)
+    (item,) = widget.list_view.items()
+    widget.list_view.setCurrentItem(item)
+    qtbot.waitUntil(lambda: widget._loaded is not None and widget._loaded[0] is item, timeout=20000)
+    widget._on_new_regions_layer_requested()
+    layer = widget._regions_layer
+    panel = widget.params_panel.regions_panel
+    panel.add_button.click()
+    assert panel.table.rowCount() == 1
+    edit = panel.table.cellWidget(0, 2).lineEdit()
+    edit.selectAll()
+    qtbot.keyClicks(edit, "cell body")
+    qtbot.keyClick(edit, Qt.Key.Key_Return)
+    widget._autosave_regions(item)  # what the 1 s autosave does, before anything is painted
+    assert panel.regions().class_names() == []  # nothing painted: nothing to save yet...
+    rows, cols = np.nonzero(np.ones((H, W // 2), bool))
+    layer.data_setitem((rows, cols), int(layer.selected_label))
+    qtbot.wait(400)  # the table's refresh
+    widget._autosave_regions(item)
+    # ...but the name given to the row is the one saved, and the one the row shows.
+    assert load_mask(item.entry.result_dir)[1].class_names() == ["cell body"]
+    assert panel.table.cellWidget(0, 2).currentText() == "cell body"
