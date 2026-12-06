@@ -31,6 +31,13 @@ LABELS_DTYPE = np.uint16
 @dataclass
 class Region:
     class_: str
+    # Analyzed in 2D in a run along a path ("restrict to 1D",
+    # `napari_gemscape2.path1d`): no spline is traced in it and its tracks
+    # are not projected. Means nothing in a 2D run. It belongs to the name
+    # rather than the label -- labels of one name pool as one class, saved
+    # as one bundle -- so `Regions` reads it per name (`two_d_classes`) and
+    # sets it per name (`set_two_d`).
+    two_d: bool = False
 
 
 def default_class(label: int) -> str:
@@ -46,15 +53,51 @@ class Regions:
     table: dict[int, Region] = field(default_factory=dict)
 
     def to_json(self) -> dict:
-        return {
-            "regions": [{"label": label, "class": region.class_} for label, region in sorted(self.table.items())],
-        }
+        # "two_d" only where it is set, so a mask without any 2D region
+        # reads (and compares, `results.same_mask`) as it always has.
+        two_d = self.two_d_classes()
+        rows = []
+        for label, region in sorted(self.table.items()):
+            row = {"label": label, "class": region.class_}
+            if region.class_ in two_d:
+                row["two_d"] = True
+            rows.append(row)
+        return {"regions": rows}
 
     @classmethod
     def from_json(cls, data: dict) -> "Regions":
         # Older bundles also carry a "classes" list and a "cell" per region;
         # neither means anything now.
-        return cls(table={int(row["label"]): Region(str(row["class"])) for row in data.get("regions", [])})
+        return cls(
+            table={
+                int(row["label"]): Region(str(row["class"]), bool(row.get("two_d", False)))
+                for row in data.get("regions", [])
+            }
+        )
+
+    def two_d_classes(self) -> set[str]:
+        """The names analyzed in 2D in a run along a path: any of whose
+        labels is marked so (`Region.two_d`)."""
+        return {region.class_ for region in self.table.values() if region.two_d}
+
+    def two_d_labels(self) -> set[int]:
+        """The labels of every name in `two_d_classes`."""
+        names = self.two_d_classes()
+        return {label for label, region in self.table.items() if region.class_ in names}
+
+    def is_two_d(self, name: str) -> bool:
+        return name in self.two_d_classes()
+
+    def all_two_d(self) -> bool:
+        """Whether every region is analyzed in 2D -- a run along a path then
+        has nothing to trace. False for an empty table."""
+        return bool(self.table) and self.two_d_classes() >= {r.class_ for r in self.table.values()}
+
+    def set_two_d(self, name: str, two_d: bool) -> None:
+        """Mark every label named `name` as analyzed in 2D (or not)."""
+        for region in self.table.values():
+            if region.class_ == name:
+                region.two_d = two_d
 
     def next_label(self, labels: np.ndarray | None = None) -> int:
         """The smallest label value above everything in the table and in
@@ -98,7 +141,8 @@ def keep_classes(labels: np.ndarray, regions: Regions, classes) -> tuple[np.ndar
     names = set(classes)
     keep = [label for label, region in regions.table.items() if region.class_ in names]
     kept = np.where(np.isin(labels, keep), labels, 0).astype(labels.dtype, copy=False)
-    table = {label: Region(regions.table[label].class_) for label in keep}
+    two_d = regions.two_d_classes()
+    table = {label: Region(regions.table[label].class_, regions.table[label].class_ in two_d) for label in keep}
     return kept, sync_table(kept, Regions(table=table))
 
 

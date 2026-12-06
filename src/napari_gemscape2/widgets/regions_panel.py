@@ -46,11 +46,20 @@ tracer (skeleton or centre line, `path1d.PathSettings.tracer`), the
 settings worth reaching for with it (`path_settings`) and a status line;
 `oneDToggled` and `pathSettingsChanged` tell the host, and "Fit"
 (`refitRequested`) has it trace and save the spline.
+
+With "restrict to 1D" on, the table gains a last column, "1D"/"2D" per
+row: a region set to 2D (a cell body beside its dendrites, say) is
+detected and linked like the rest but kept off the path -- no spline is
+traced in it, and its tracks are analyzed in 2D (`Region.two_d`). The
+choice belongs to the name, as the bundle does: every row of one name
+shows and sets the same one, and a row renamed to a name already in use
+takes that name's.
 """
 
 from __future__ import annotations
 
 import re
+from dataclasses import replace
 from typing import Optional
 
 import numpy as np
@@ -143,6 +152,8 @@ class RegionsPanel(QWidget):
         super().__init__()
         self._layer = None
         self._shown_labels: list[int] = []
+        # Each row's 1D/2D as shown before its name was last edited (`_set_class`).
+        self._own_two_d: dict[int, bool] = {}
         self._refresh_timer = QTimer(self)
         self._refresh_timer.setSingleShot(True)
         self._refresh_timer.setInterval(150)
@@ -252,8 +263,13 @@ class RegionsPanel(QWidget):
         )
         self.remove_button.clicked.connect(self._remove_selected)
 
-        self.table = _RegionsTable(0, 3)
-        self.table.setHorizontalHeaderLabels(["", "label", "name"])
+        self.table = _RegionsTable(0, 4)
+        self.table.setHorizontalHeaderLabels(["", "label", "name", "dim"])
+        self.table.horizontalHeaderItem(3).setToolTip(
+            "With \"restrict to 1D\": analyze this region along the path (1D), or\n"
+            "in 2D -- no spline traced in it, its tracks left as they are. Set per\n"
+            "name: every region of one name is analyzed the same way."
+        )
         self.table.verticalHeader().setVisible(False)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
@@ -262,6 +278,7 @@ class RegionsPanel(QWidget):
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
         self.table.setMaximumHeight(8 * self.table.fontMetrics().height() + 24)
         self.table.itemSelectionChanged.connect(self._on_row_selected)
         self.table.removeRequested.connect(self._remove_selected)
@@ -434,7 +451,7 @@ class RegionsPanel(QWidget):
         if self._layer is None:
             return None
         live = layer_regions(self._layer)
-        regions = Regions(table={label: Region(region.class_) for label, region in live.table.items()})
+        regions = Regions(table={label: replace(region) for label, region in live.table.items()})
         sync_table(np.asarray(self._layer.data), regions)
         name_default_regions(self._layer, regions)
         return regions
@@ -531,6 +548,8 @@ class RegionsPanel(QWidget):
             combo.currentTextChanged.connect(lambda text, label=label: self._set_class(label, text))
             combo.lineEdit().editingFinished.connect(self._refresh_name_choices)
             self.table.setCellWidget(row, 2, combo)
+            self._own_two_d[label] = regions.is_two_d(region.class_)
+            self.table.setCellWidget(row, 3, self._dims_box(label, self._own_two_d[label]))
             if label == pending:
                 self.table.selectRow(row)
         self.table.blockSignals(blocked)
@@ -556,8 +575,62 @@ class RegionsPanel(QWidget):
     def _set_class(self, label: int, name: str) -> None:
         name = name.strip()
         if name and self._layer is not None and label in layer_regions(self._layer).table:
-            layer_regions(self._layer).table[label].class_ = name
+            table = layer_regions(self._layer).table
+            region = table[label]
+            # Joining a name already in use takes its 1D/2D, so one name is never both.
+            # Typing passes through other names on the way, so a name of its own gives the row back its own.
+            others = [r for other, r in table.items() if other != label and r.class_ == name]
+            own = self._own_two_d.setdefault(label, region.two_d)
+            region.two_d = any(r.two_d for r in others) if others else own
+            region.class_ = name
+            self._sync_dims_boxes()
             self.regionsEdited.emit()
+
+    # -- 1D / 2D per region --
+
+    def _dims_box(self, label: int, two_d: bool) -> QComboBox:
+        box = QComboBox()
+        box.addItem("1D", False)
+        box.addItem("2D", True)
+        box.setCurrentIndex(1 if two_d else 0)
+        box.setToolTip(
+            "1D: analyzed along the path traced in this region.\n"
+            "2D: no spline traced here; its tracks are analyzed in 2D."
+        )
+        box.currentIndexChanged.connect(lambda _index, label=label, box=box: self._set_two_d(label, box.currentData()))
+        return box
+
+    def _set_two_d(self, label: int, two_d: bool) -> None:
+        if self._layer is None:
+            return
+        regions = layer_regions(self._layer)
+        region = regions.table.get(label)
+        if region is None:
+            return
+        regions.set_two_d(region.class_, bool(two_d))
+        for other, r in regions.table.items():
+            if r.class_ == region.class_:
+                self._own_two_d[other] = bool(two_d)
+        self._sync_dims_boxes()
+        self.regionsEdited.emit()
+
+    def _sync_dims_boxes(self) -> None:
+        """Show every row its name's 1D/2D, after one row changed it (or its name)."""
+        if self._layer is None:
+            return
+        regions = layer_regions(self._layer)
+        for row, label in enumerate(self._shown_labels):
+            box = self.table.cellWidget(row, 3)
+            region = regions.table.get(label)
+            if box is None or region is None:
+                continue
+            blocked = box.blockSignals(True)
+            box.setCurrentIndex(1 if regions.is_two_d(region.class_) else 0)
+            box.blockSignals(blocked)
+
+    def two_d_classes(self) -> set[str]:
+        """The names set to 2D in the current layer's table."""
+        return layer_regions(self._layer).two_d_classes() if self._layer is not None else set()
 
     def _refresh_name_choices(self) -> None:
         """Offer every row the names in use now, after one was edited."""
@@ -583,7 +656,8 @@ class RegionsPanel(QWidget):
             return
         regions = layer_regions(layer)
         label = regions.next_label(np.asarray(layer.data))
-        regions.table[label] = Region(layer_class_name(layer) or default_class(label))
+        name = layer_class_name(layer) or default_class(label)
+        regions.table[label] = Region(name, regions.is_two_d(name))
         layer.selected_label = label
         layer.mode = "paint"
         self.refresh(force=True)
@@ -616,6 +690,8 @@ class RegionsPanel(QWidget):
     def _sync_enabled(self) -> None:
         self._body.setVisible(self.use_mask.isChecked())
         self._path_body.setVisible(self.use_1d.isChecked())
+        # 1D or 2D per region only means something in a run along a path.
+        self.table.setColumnHidden(3, not self.use_1d.isChecked())
         has_layer = self._layer is not None
         self.layer_picker.setEnabled(self.layer_picker.count() > 0)
         for widget in (self.add_button, self.remove_button, self.table):

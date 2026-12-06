@@ -365,6 +365,19 @@ regions" on the Detect tab, analyzes the movie along that path:
    The Diffusion widget's first tab, **Kymograph**, shows them for the loaded
    tracks and can re-save them with another band.
 
+**1D and 2D regions in one movie.** With "restrict to 1D" on, the regions
+table gains a **dim** column on the right: **1D** (the default) or **2D** per
+region. A region set to 2D -- a cell body beside its dendrites, say -- is
+detected and linked like the others, but no spline is traced in it and its
+tracks are not projected: its bundle is saved as a plain 2D one (no
+`tracks_1d.parquet`, spline or kymographs), and its diffusion analysis is 2D.
+The choice belongs to the region's *name*, since a name is one bundle: every
+region of that name follows it, and a region renamed to a name in use takes
+that name's. It is saved with the mask (`"two_d": true` in `mask.json` and the
+bundle's `regions.json`), so changing it marks that region's results out of
+date. A batch follows each movie's own mask: a movie's 2D region is run in 2D
+and needs no path image, even from a 1D template.
+
 Everything downstream is then 1D. The diffusionkit table built from a 1D
 bundle has the arc length as its one informative axis: the second is made
 uninformative (a constant with a 1 m localization SD, whose likelihood terms

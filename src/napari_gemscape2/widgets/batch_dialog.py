@@ -88,6 +88,7 @@ from napari_gemscape2.results import (
     has_mask,
     has_result,
     mask_class_names,
+    mask_two_d_classes,
     mask_is_stale,
     load_diffusion_summary,
     load_manifest,
@@ -320,11 +321,13 @@ class BatchDialog(QDialog):
                 image_path, skipped, masked=has_mask(result_dir), is_template=result_dir.name == template.name
             )
             painted = set(mask_class_names(result_dir))
+            two_d = mask_two_d_classes(result_dir) if self._path_1d else set()
             for job in jobs:
                 output = _Output(job, has_bundle=has_result(job.result_dir),
                                  has_tracks=(job.result_dir / TRACKS_FILENAME).exists())
                 output.unpainted = job.region is not None and job.region not in painted
-                if self._path_1d:
+                # A region the movie's mask marks as 2D is run in 2D: it needs no path.
+                if self._path_1d and not (job.region is not None and job.region in two_d):
                     if not has_mask(result_dir):
                         output.no_path = "no mask painted on its path"
                     elif movie_path_image(result_dir, image_path) is None and not (

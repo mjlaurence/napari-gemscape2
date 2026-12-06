@@ -363,6 +363,15 @@ def _class_names(path: Path) -> list[str]:
     return Regions.from_json(json.loads(path.read_text(encoding="utf-8"))).class_names()
 
 
+def mask_two_d_classes(result_dir: str | Path) -> set[str]:
+    """The names the movie's mask marks as analyzed in 2D in a run along a
+    path (`Regions.two_d_classes`), without reading the image."""
+    path = Path(result_dir) / MASK_REGIONS_FILENAME
+    if not has_mask(result_dir) or not path.exists():
+        return set()
+    return Regions.from_json(json.loads(path.read_text(encoding="utf-8"))).two_d_classes()
+
+
 def mask_class_names(result_dir: str | Path) -> list[str]:
     """The region names of the movie's mask (`mask.json`), without
     reading the image; empty without a mask."""

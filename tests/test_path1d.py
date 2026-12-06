@@ -833,3 +833,205 @@ def test_a_saved_1d_bundle_reads_back_sound(bundle_1d, tmp_path):
     analyze_bundle(work, DiffusionSettings())
     assert check_bundle(work) == []
     assert not [p for p in work.rglob("*") if "partial" in p.name or p.name.endswith(".tmp")]
+
+
+# --- regions analyzed in 2D beside the path ------------------------------------------------
+
+
+def _split_arc():
+    """`_painted`'s arc cut in two: its left half "dendrite" (1D), its right half "soma", set to 2D."""
+    labels, _regions = _painted()
+    labels[:, W // 2:][labels[:, W // 2:] == 1] = 2
+    return labels, Regions(table={1: Region("dendrite"), 2: Region("soma", two_d=True)})
+
+
+def test_two_d_belongs_to_the_name_and_is_saved_only_where_set():
+    from napari_gemscape2.regions import keep_classes
+    from napari_gemscape2.results import same_mask
+
+    regions = Regions(table={1: Region("dendrite"), 2: Region("soma"), 3: Region("soma")})
+    assert regions.to_json() == {"regions": [{"label": 1, "class": "dendrite"}, {"label": 2, "class": "soma"},
+                                             {"label": 3, "class": "soma"}]}
+    regions.table[3].two_d = True  # one label of the name is enough
+    assert regions.two_d_classes() == {"soma"} and regions.two_d_labels() == {2, 3}
+    assert not regions.all_two_d()
+    assert [row.get("two_d") for row in regions.to_json()["regions"]] == [None, True, True]
+    back = Regions.from_json(regions.to_json())
+    assert back.two_d_labels() == {2, 3}
+    regions.set_two_d("soma", False)
+    assert not regions.two_d_classes()
+    regions.set_two_d("soma", True)
+    labels = np.array([[1, 2, 3]], dtype=np.uint16)
+    kept_labels, kept = keep_classes(labels, regions, ["soma"])
+    assert kept.all_two_d()
+    # Switching a region between 1D and 2D changes the mask its results were made with.
+    assert not same_mask((labels, regions), (labels, Regions(table={1: Region("dendrite"), 2: Region("soma"),
+                                                                     3: Region("soma")})))
+
+
+def test_a_2d_region_is_not_traced_and_its_tracks_are_not_projected():
+    labels, regions = _split_arc()
+    enhancement = path1d.enhance_path_image(_path_image())
+    net = path1d.fit_path_network(enhancement, labels, regions, path1d.PathSettings(gap_threshold_px=2.0))
+    assert len(net) >= 1 and {seg.region for seg in net.segments} == {1}
+    tracks = pl.DataFrame({
+        "track_id": [1, 1, 2, 2], "frame": [0, 1, 0, 1],
+        "x": [30.0, 31.0, 120.0, 121.0], "y": [55.0, 56.0, 60.0, 60.0],
+        "se_x": [0.2] * 4, "se_y": [0.2] * 4, "region": [1, 1, 2, 2],
+    })
+    out = path1d.project_tracks(tracks, net, regions)
+    assert out.filter(pl.col("region") == 1)["path_s_px"].null_count() == 0
+    # The network's only region would otherwise take every track on.
+    assert out.filter(pl.col("region") == 2)["path_s_px"].null_count() == 2
+    assert path1d.project_tracks(tracks, net).filter(pl.col("region") == 2)["path_s_px"].null_count() == 0
+    # Tracks in 2D regions alone: a 2D table, without the path columns.
+    alone = path1d.project_tracks(tracks.filter(pl.col("region") == 2), net, regions)
+    assert not path1d.has_path_columns(alone)
+
+
+def test_the_regions_panel_sets_1d_or_2d_per_name(qtbot):
+    from napari.layers import Labels
+
+    from napari_gemscape2.widgets.regions_panel import RegionsPanel, layer_regions
+
+    panel = RegionsPanel()
+    qtbot.addWidget(panel)
+    panel.show()
+    labels = np.zeros((20, 30), dtype=np.uint16)
+    labels[2:5, 2:5], labels[8:12, 8:12], labels[14:18, 20:25] = 1, 2, 3
+    layer = Labels(labels, name="regions")
+    layer.metadata["regions"] = Regions(table={1: Region("dendrite"), 2: Region("soma"), 3: Region("soma")})
+    panel.set_layer(layer)
+    panel.use_mask.setChecked(True)
+    assert panel.table.isColumnHidden(3)  # 1D or 2D means nothing in a 2D run
+    panel.use_1d.setChecked(True)
+    assert not panel.table.isColumnHidden(3)
+    edited = []
+    panel.regionsEdited.connect(lambda: edited.append(True))
+    boxes = [panel.table.cellWidget(row, 3) for row in range(3)]
+    assert [box.currentText() for box in boxes] == ["1D", "1D", "1D"]
+    boxes[1].setCurrentIndex(boxes[1].findText("2D"))
+    assert edited and [box.currentText() for box in boxes] == ["1D", "2D", "2D"]
+    assert panel.regions().two_d_labels() == {2, 3}
+    # Typed through a name in use on the way to one of its own, a row keeps its own choice.
+    name_box = panel.table.cellWidget(1, 2)
+    name_box.setCurrentText("dendrite")
+    assert boxes[1].currentText() == "1D"
+    name_box.setCurrentText("dendrite 2")
+    assert boxes[1].currentText() == "2D"
+    name_box.setCurrentText("soma")
+    assert [box.currentText() for box in boxes] == ["1D", "2D", "2D"]
+    # A row renamed to a name in use takes that name's choice.
+    panel.table.cellWidget(0, 2).setCurrentText("soma")
+    assert boxes[0].currentText() == "2D" and layer_regions(layer).all_two_d()
+
+
+def test_a_2d_region_of_a_1d_template_is_run_in_2d(bundle_1d, tmp_path):
+    import shutil
+
+    from napari_gemscape2.batch import detect_track_bundle, detect_track_is_current
+    from napari_gemscape2.pipeline import DetectTrackParams
+    from napari_gemscape2.results import load_manifest, load_regions, save_mask
+
+    root, _bundle, _extra = bundle_1d
+    shutil.copy(root / "worm1_dendrite.ome.tif", tmp_path / "worm1_dendrite.ome.tif")
+    shutil.copy(root / "worm1_dendrite_red.tif", tmp_path / "worm1_dendrite_red.tif")
+    mask_dir = tmp_path / "results" / "worm1_dendrite.ome"
+    save_mask(mask_dir, *_split_arc())
+    params = DetectTrackParams(sigma=1.3, search_radius=4.0, min_track_length=3,
+                               camera_kwargs=dict(offset=100.0, gain=1.0),
+                               path_1d=path1d.PathSettings(gap_threshold_px=2.0).record())
+    for region, one_d in (("dendrite", True), ("soma", False)):
+        out = tmp_path / "results" / region / "worm1_dendrite.ome"
+        extra = detect_track_bundle(tmp_path / "worm1_dendrite.ome.tif", out, params, packages={},
+                                    region_classes=[region], mask_dir=mask_dir)
+        assert extra["n_tracks"] > 0
+        assert (extra["path_1d"] is not None) is one_d
+        assert (out / path1d.TRACKS_1D_FILENAME).exists() is one_d
+        assert (out / path1d.SPLINES_FILENAME).exists() is one_d
+        assert detect_track_is_current(out, params, [region], mask_dir)
+    soma = tmp_path / "results" / "soma" / "worm1_dendrite.ome"
+    assert load_regions(soma)[1].all_two_d()
+    assert load_manifest(soma)["params"]["path_1d"] is None
+    # Switched back to 1D in the movie's mask, the soma's 2D results are out of date.
+    labels, regions = _split_arc()
+    regions.set_two_d("soma", False)
+    save_mask(mask_dir, labels, regions)
+    assert not detect_track_is_current(soma, params, ["soma"], mask_dir)
+
+
+def test_1d_and_2d_regions_of_one_movie_in_the_experiment_list(qtbot, tmp_path, monkeypatch):
+    pytest.importorskip("pytestqt")
+    import tifffile
+    from napari.components import ViewerModel
+
+    from napari_gemscape2.results import load_manifest, load_regions
+    from napari_gemscape2.widgets import experiment_list as el
+
+    _movie_along_arc(tmp_path / "worm6_dendrite.ome.tif", seed=4)
+    red = tmp_path / "worm6_dendrite_red.tif"
+    tifffile.imwrite(red, _path_image(seed=2).astype(np.uint16))
+    monkeypatch.setattr(el.QFileDialog, "getOpenFileName", staticmethod(lambda *_args: (str(red), "")))
+    viewer = ViewerModel()
+    widget = el.ExperimentListWidget(viewer)
+    qtbot.addWidget(widget)
+    params = widget.params_panel
+    monkeypatch.setattr(params, "get_sigma", lambda: 1.3)
+    monkeypatch.setattr(params, "get_camera_kwargs", lambda: dict(offset=100.0, gain=1.0))
+    monkeypatch.setattr(params, "get_search_radius", lambda: 4.0)
+    monkeypatch.setattr(params, "get_min_track_length", lambda: 3)
+    widget.list_view.load_folder(tmp_path)
+    item = next(i for i in widget.list_view.items() if i.entry.image_path.name.startswith("worm6_dendrite.ome"))
+    widget.list_view.setCurrentItem(item)
+    qtbot.waitUntil(lambda: widget._loaded is not None and widget._loaded[0] is item, timeout=30000)
+    panel = params.regions_panel
+    panel.use_1d.setChecked(True)
+    qtbot.waitUntil(lambda: widget._path_enhancement is not None, timeout=30000)
+
+    layer = widget._regions_layer
+    labels, _regions = _split_arc()
+    layer.data = labels
+    panel.refresh(force=True)
+    for row, label in enumerate(panel._shown_labels):
+        panel.table.cellWidget(row, 2).setCurrentText({1: "dendrite", 2: "soma"}[label])
+    soma_row = panel._shown_labels.index(2)
+    box = panel.table.cellWidget(soma_row, 3)
+    box.setCurrentIndex(box.findText("2D"))
+    widget._autosave_regions(item)
+    panel.fit_button.click()
+    assert widget._path_network is not None and {seg.region for seg in widget._path_network.segments} == {1}
+    assert "in 2D: soma" in panel.path_status.text()
+
+    widget._run_detect_step()
+    qtbot.waitUntil(lambda: widget._worker is None, timeout=60000)
+    widget._run_track_step()
+    qtbot.waitUntil(lambda: widget._worker is None, timeout=60000)
+    tracks = widget._session.tracks_df
+    assert path1d.has_path_columns(tracks)
+    assert tracks.filter(pl.col("region") == 2)["path_s_px"].null_count() == tracks.filter(pl.col("region") == 2).height
+    assert widget._save_result()
+    root = item.entry.result_dir.parent
+    dendrite, soma = (root / name / item.entry.result_dir.name for name in ("dendrite", "soma"))
+    assert (dendrite / path1d.TRACKS_1D_FILENAME).exists() and (dendrite / path1d.SPLINES_FILENAME).exists()
+    assert load_manifest(dendrite)["params"]["path_1d"] is not None
+    assert not (soma / path1d.TRACKS_1D_FILENAME).exists() and not (soma / path1d.SPLINES_FILENAME).exists()
+    assert not (soma / path1d.KYMOGRAPH_DIRNAME).exists()
+    assert load_manifest(soma)["params"]["path_1d"] is None
+    assert load_regions(soma)[1].all_two_d()
+    assert pl.read_parquet(soma / "tracks.parquet").height > 0
+
+    # All regions 2D: Detect and Track run in 2D, with nothing to trace. (Saving reopens the movie, its
+    # path image thresholded again in the background.)
+    qtbot.waitUntil(lambda: widget._path_enhancement is not None and widget._path_worker is None, timeout=30000)
+    assert panel.get_use_1d() and panel.two_d_classes() == {"soma"}
+    box = panel.table.cellWidget(panel._shown_labels.index(1), 3)
+    box.setCurrentIndex(box.findText("2D"))
+    widget._autosave_regions(item)
+    panel.fit_button.click()
+    assert "every region is set to 2D" in panel.path_status.text()
+    widget._run_detect_step()
+    qtbot.waitUntil(lambda: widget._worker is None, timeout=60000)
+    assert widget._session.points_df.height > 0
+    widget._run_track_step()
+    qtbot.waitUntil(lambda: widget._worker is None, timeout=60000)
+    assert not path1d.has_path_columns(widget._session.tracks_df) and widget._session.path_network is None

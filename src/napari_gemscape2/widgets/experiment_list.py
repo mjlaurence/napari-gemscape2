@@ -104,6 +104,10 @@ linking, every track is projected onto the spline (`path1d.project_tracks`,
 in the track worker), so the Tracks layer carries the path columns and
 the diffusion widget's analysis is 1D. Saving writes the raw 2D tracks,
 the 1D projection, the spline and the kymographs into each bundle.
+A region set to 2D in the regions table (`Regions.two_d_classes`) is
+left out of all that: no spline is traced in it, its tracks are not
+projected, and its bundle is saved as a 2D one -- so one movie can hold
+dendrites analyzed along their path beside a cell body analyzed in 2D.
 
 Runs write **nothing** until "Save results" is pressed
 (`_save_result`). The filter histograms on both tabs are the reason:
@@ -1817,11 +1821,16 @@ class ExperimentListWidget(QWidget):
                 note += f" · {n_bridges} gap{'s' if n_bridges != 1 else ''} bridged ({bridged}, orange)"
             if n_junctions:
                 note += f" · {n_junctions} junction{'s' if n_junctions != 1 else ''}"
+        two_d = sorted(regions.two_d_classes() & set(regions.class_names()))
+        if two_d:
+            note += f" · in 2D: {', '.join(two_d)}"
         if network.segments:
             panel.set_path_status(
                 f"spline: {len(network)} segment{'s' if len(network) != 1 else ''} · {length}{note} · saved",
                 level="ok",
             )
+        elif regions.all_two_d():
+            panel.set_path_status("every region is set to 2D: no spline to trace, the run is a 2D one")
         else:
             panel.set_path_status("no spline could be traced within the painted regions", level="error")
         self._project_session(network)
@@ -1869,7 +1878,11 @@ class ExperimentListWidget(QWidget):
                 # bundle open -- it is traced on the movie's whole mask -- must not move that region's
                 # tracks along the path by the other regions' lengths, or its saved analysis goes stale.
                 network = network.within(present_labels(session.labels))
-            projected = path1d.project_tracks(session.tracks_df, network)
+            projected = path1d.project_tracks(session.tracks_df, network, session.regions)
+            if not path1d.has_path_columns(projected):
+                # Every track is in a region set to 2D: back to 2D, as above.
+                self._project_session(None)
+                return
             had = [c for c in path1d.PATH_COLUMNS if c in session.tracks_df.columns]
             same = path1d.has_path_columns(session.tracks_df) and projected.select(had).equals(
                 session.tracks_df.select(had)
@@ -2017,8 +2030,18 @@ class ExperimentListWidget(QWidget):
         if layer is None or not np.array_equal(np.asarray(layer.data), session.labels):
             return None
         current = copy.deepcopy(self.params_panel.regions_panel.regions())
+        if session.regions is not None and current.two_d_labels() != session.regions.two_d_labels():
+            return current  # a region switched between 1D and 2D
         relabeled = label_points(df.select("y", "x"), session.labels, current)["region_class"]
         return None if relabeled.equals(df["region_class"]) else current
+
+    def _runs_along_path(self, session: PipelineSession) -> bool:
+        """Whether a run of `session` goes along a path: "restrict to 1D" on,
+        and not every one of its regions set to 2D (`Regions.all_two_d`) --
+        a run within 2D regions alone is a 2D run, with no spline to trace."""
+        if not self.params_panel.regions_panel.get_use_1d():
+            return False
+        return not (session.regions is not None and session.regions.all_two_d())
 
     def _take_region_names(self, session: PipelineSession) -> None:
         """Rename `session`'s regions and its detections' `region_class` to
@@ -2073,7 +2096,7 @@ class ExperimentListWidget(QWidget):
                 self.params_panel.set_detect_status(f"error: {exc}", level="error")
                 return
         session.path_network = session.path_record = None
-        if self.params_panel.regions_panel.get_use_1d():
+        if self._runs_along_path(session):
             # Along a path: the spline, traced on the mask as it is now.
             self._refit_path(item)
             if self._path_network is None or not self._path_network.segments:
@@ -2291,7 +2314,7 @@ class ExperimentListWidget(QWidget):
         emitter = _ProgressEmitter()
         emitter.updated.connect(self._on_progress)
         network = None
-        if self.params_panel.regions_panel.get_use_1d():
+        if self._runs_along_path(session):
             network = self._path_network
             if network is None or not network.segments:
                 self.params_panel.set_track_status(
@@ -2675,7 +2698,13 @@ class ExperimentListWidget(QWidget):
             # A 1D run: this bundle's share of the spline (its regions'
             # segments, at their ids, laid out from zero), recorded and saved
             # with it, its tracks' arc lengths laid out to match.
+            # A region set to 2D (`Regions.two_d_classes`) is saved as a 2D
+            # bundle: its tracks were left off the path.
             network = session.path_network
+            if regions is not None and regions.all_two_d():
+                network = None
+                if tracks is not None:
+                    tracks = tracks.drop([c for c in path1d.PATH_COLUMNS if c in tracks.columns])
             if network is not None and (tracks is None or path1d.has_path_columns(tracks)):
                 if labels is not None:
                     network = network.within(present_labels(labels))
@@ -3064,7 +3093,9 @@ def _run_track_worker(
     session.path_network = network
     session.path_record = network.record(session.pixel_size_um) if network is not None else None
     if network is not None:
-        session.tracks_df = path1d.project_tracks(session.tracks_df, network)
+        session.tracks_df = path1d.project_tracks(session.tracks_df, network, session.regions)
+        if not path1d.has_path_columns(session.tracks_df):  # every track in a region set to 2D
+            session.path_network = session.path_record = None
     return session
 
 

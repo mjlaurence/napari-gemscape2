@@ -36,7 +36,7 @@ import json
 import os
 import re
 import threading
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Iterable, Optional, Sequence
 
@@ -269,9 +269,11 @@ def detect_track_bundle(
     (`region_results_root`)."""
     labels, regions = movie_mask(mask_dir or result_dir, region_classes)
     network = enhancement = None
-    if params.path_1d is not None:
+    if params.path_1d is not None and not (regions is not None and regions.all_two_d()):
         # Along a path: traced within the run's regions (fitted afresh, with
         # the template's settings, so every movie is traced the same way).
+        # Regions the movie's mask marks as 2D are left out of it, and a run
+        # within such regions alone is a 2D one.
         network, enhancement = run_path_network(mask_dir or result_dir, image_path, labels, regions, params.path_1d)
     session = run_detect_track_session(
         image_path,
@@ -285,7 +287,7 @@ def detect_track_bundle(
         regions=regions,
     )
     if network is not None:
-        session.tracks_df = path1d.project_tracks(session.tracks_df, network)
+        session.tracks_df = path1d.project_tracks(session.tracks_df, network, regions)
         # A cut on the distance off the path (`mean_path_dist_px`) needed the projection.
         session.tracks_df = apply_track_filters(session.tracks_df, params.track_filters, session.pixel_size_um,
                                                 session.dt_s)
@@ -332,7 +334,8 @@ def run_path_network(
     if image is None:
         saved = Path(mask_dir) / path1d.SPLINES_FILENAME
         if saved.exists():
-            return path1d.read_splines(saved).within(np.unique(labels[labels > 0])), None
+            two_d = regions.two_d_labels() if regions is not None else set()
+            return path1d.read_splines(saved).within(v for v in np.unique(labels[labels > 0]) if int(v) not in two_d), None
         raise ValueError("no path image for this movie: choose one with \"restrict to 1D\" in the Detect tab, "
                          "or put a *_red file named after the movie beside it")
     enhancement = path1d.enhance_path_image(path1d.load_path_image(image), settings)
@@ -382,6 +385,11 @@ def detect_track_is_current(
     try:
         manifest = load_manifest(result_dir)
         saved = manifest.get("params") or {}
+        if params.path_1d is not None:
+            # Within regions marked 2D alone, the run is a 2D one (`detect_track_bundle`).
+            _labels, regions = movie_mask(mask_dir or result_dir, region_classes)
+            if regions is not None and regions.all_two_d():
+                params = replace(params, path_1d=None)
         if _settings_key(DetectTrackParams(**detect_track_params_from_manifest(manifest))) != _settings_key(params):
             return False
         # A batch runs every frame of the first channel and plane.

@@ -561,14 +561,16 @@ def fit_path_network(
     no gap is bridged). `settings.tracer` "skeleton" traces each region's dendrite as strands through its
     branch points (`path_trace.trace_region`; each strand a segment); "centerline" gives every connected piece
     of the threshold inside the region its own spline, cut into segments where it leaves the dendrite.
-    `regions` names them (a segment carries its region's label and name). `bridge_record` collects every gap
-    the skeleton tracer considered bridging, judged."""
+    `regions` names them (a segment carries its region's label and name); a region it marks as analyzed in 2D
+    (`Regions.two_d_labels`) is not traced. `bridge_record` collects every gap the skeleton tracer considered
+    bridging, judged."""
     binary = enhancement.binary
     if labels is not None and labels.shape != binary.shape:
         raise ValueError(f"the regions are {labels.shape}, but the path image is {binary.shape}")
     if settings.tracer not in ("skeleton", "centerline"):
         raise ValueError(f"unknown tracer {settings.tracer!r}: 'skeleton' or 'centerline'")
-    region_labels = [0] if labels is None else [int(v) for v in np.unique(labels) if v != 0]
+    two_d = regions.two_d_labels() if regions is not None and labels is not None else set()
+    region_labels = [0] if labels is None else [int(v) for v in np.unique(labels) if v != 0 and int(v) not in two_d]
     segments: list[PathSegment] = []
     components: list[PathComponent] = []
     junctions: list[PathJunction] = []
@@ -826,7 +828,9 @@ def movie_network(
 # --- projecting the tracks ---------------------------------------------------------
 
 
-def project_tracks(tracks_df: pl.DataFrame, network: PathNetwork) -> pl.DataFrame:
+def project_tracks(
+    tracks_df: pl.DataFrame, network: PathNetwork, regions: Optional[Regions] = None
+) -> pl.DataFrame:
     """`tracks_df` with the `PATH_COLUMNS`, replacing any it had. Each track is put on one segment, in its own
     region when the table has `region` (tracks are linked region by region): the one most of its points are
     nearest. Each point's arc length is continuous -- the nearest spline sample's, plus the point's offset
@@ -834,10 +838,17 @@ def project_tracks(tracks_df: pl.DataFrame, network: PathNetwork) -> pl.DataFram
     (`spline_projection.py`'s `d_spline`). Its offset across the path, `path_n_px`, is the same offset onto
     the normal, signed (one side of the segment positive throughout), so a step's change in it is the step
     projected across the path; `path_dist_px` is its size. Points past a segment's end run on along its end
-    tangent. A track with no segment in its region gets nulls."""
+    tangent. A track with no segment in its region gets nulls.
+
+    A track in a region `regions` marks as analyzed in 2D (`Regions.two_d_labels`) is left off the path,
+    with nulls too; when every track is, the table is returned without the path columns -- a 2D table, as
+    a run in a 2D region alone is."""
     from scipy.spatial import cKDTree
 
     tracks_df = tracks_df.drop([c for c in (*PATH_COLUMNS, STEP_COLUMN) if c in tracks_df.columns])
+    two_d = regions.two_d_labels() if regions is not None and "region" in tracks_df.columns else set()
+    if two_d and tracks_df.height and tracks_df["region"].is_in(sorted(two_d)).all():
+        return tracks_df
     if tracks_df.height == 0:
         return tracks_df.with_columns(pl.lit(None, dtype=dtype).alias(name) for name, dtype in PATH_SCHEMA.items())
     order = tracks_df.with_row_index("_row").sort("track_id", "frame")
@@ -870,6 +881,8 @@ def project_tracks(tracks_df: pl.DataFrame, network: PathNetwork) -> pl.DataFram
     starts = np.flatnonzero(np.r_[True, ids[1:] != ids[:-1]])
     ends = np.r_[starts[1:], n]
     for a, b in zip(starts, ends):
+        if region[a] is not None and int(region[a]) in two_d:
+            continue
         p = pool(int(region[a]) if region[a] is not None else 0)
         if p is None:
             continue
