@@ -618,7 +618,7 @@ def test_reopening_a_regions_bundle_and_tracing_the_movies_spline_leaves_its_tra
 
     from napari_gemscape2.widgets.experiment_list import ExperimentListWidget
 
-    labels, _regions = _painted()
+    labels, regions = _painted()
     region = network.segments[0].region
     whole = path1d.PathNetwork([path1d.PathSegment(99, network.segments[0].x, network.segments[0].y + 30, 7,
                                                    "other", 0, 0.0), *network.segments])
@@ -628,8 +628,8 @@ def test_reopening_a_regions_bundle_and_tracing_the_movies_spline_leaves_its_tra
     tracks = pl.DataFrame({"track_id": [1] * 20, "frame": list(range(20)), "x": x[100:120], "y": y[100:120],
                            "se_x": [0.1] * 20, "se_y": [0.1] * 20, "region": [region] * 20})
     saved = path1d.project_tracks(tracks, whole.within([region]))  # as its bundle has them
-    session = SimpleNamespace(tracks_df=saved, labels=labels, path_network=None, path_record=None,
-                              pixel_size_um=PX)
+    session = SimpleNamespace(tracks_df=saved, labels=labels, regions=regions, path_network=None,
+                              path_record=None, pixel_size_um=PX)
     fake = SimpleNamespace(_session=session)  # anything more it touched would be an AttributeError
     ExperimentListWidget._project_session(fake, whole)
     assert session.tracks_df is saved
