@@ -4,7 +4,12 @@ grid likelihoods over D and its fBm fits of alpha, the populations read
 across tracks, the spatial classes, and the classic MSD fits as a
 comparison.
 
-Layout: one permanent **tracks pane** on top, a stack of **analysis tabs**
+Layout: the **region** being analyzed at the very top (`_RegionRow`: which
+of the movie's regions, how many tracks, and the bundle it saves to -- a
+movie saved within regions has one bundle per region, and picking another
+region's opens it through the experiment list; tracks that span several
+regions are analyzed one region at a time or all compared), then one
+permanent **tracks pane**, a stack of **analysis tabs**
 below it, and a footer, split by a drag-resizable `QSplitter`. Above the
 tabs sit the run inputs both posterior tabs share, the camera exposure and
 the shortest track fitted (`_AcquisitionRow`).
@@ -158,6 +163,7 @@ from qtpy.QtWidgets import (
     QFormLayout,
     QHBoxLayout,
     QLabel,
+    QMessageBox,
     QProgressBar,
     QPushButton,
     QSizePolicy,
@@ -193,6 +199,7 @@ from napari_gemscape2.diffusion import (
     posterior_results_table,
     region_class_groups,
     restore_analysis,
+    saved_layouts,
     summarize,
     track_posterior,
     tracks_summary_table,
@@ -200,6 +207,7 @@ from napari_gemscape2.diffusion import (
 )
 from napari_gemscape2.fbm import FbmAnalysis, alpha_population, population_stage, restore_fbm
 from napari_gemscape2.outputs import analysis_outputs, output_groups
+from napari_gemscape2.path1d import bundle_network
 from napari_gemscape2.spatial import CLASS_COLORS, class_color, restore_spatial, spatial_columns
 from napari_gemscape2.track_map import plot_track_map
 from napari_gemscape2.results import (
@@ -225,11 +233,12 @@ from napari_gemscape2.joint_plot import (
     plot_track_posterior,
 )
 from napari_gemscape2.pipeline import filter_mask
-from napari_gemscape2.viewer import region_classes, set_tracks_layer_data
+from napari_gemscape2.viewer import region_bundle_provider, region_classes, set_tracks_layer_data
 from napari_gemscape2.widgets.feature_filters import FeatureFilterPanel
 from napari_gemscape2.widgets.msd_tab import MSDTab
 from napari_gemscape2.widgets.fbm_tab import FbmTab
 from napari_gemscape2.widgets.spatial_section import SpatialSection
+from napari_gemscape2.widgets.kymograph_tab import KymographTab
 from napari_gemscape2.widgets.msd_widgets import fit_window_to_figure
 from napari_gemscape2.widgets.params_panel import _compact_form, _ispin
 
@@ -568,23 +577,6 @@ class _TracksPane(QWidget):
         # four controls has a 350px minimum width -- on its own wider than
         # everything else in this widget put together. A FlowLayout wraps
         # to two lines only once the dock is actually too narrow for one.
-        # Which region's tracks to show and fit -- only there when the
-        # layer's tracks span more than one region class
-        # (`regions.label_points`), so a single-field run doesn't carry a
-        # control with one choice.
-        self._region_label = QLabel("Region:")
-        self._region_picker = QComboBox()
-        self._region_picker.setToolTip(
-            "Show (and, with \"restrict fits to filtered tracks\", fit) only the\n"
-            "tracks of one region class (nucleus, cytoplasm, ...). Each region\n"
-            "was linked on its own, so no track spans two."
-        )
-        self._region_picker.currentIndexChanged.connect(lambda _i: self.host.on_filters_changed())
-        # A row of its own, hidden whole: qtkit's FlowLayout still spaces a
-        # hidden item, which left a blank line in the control row.
-        self._region_row = flow_row(self._region_label, self._region_picker)
-        self._region_row.setVisible(False)
-
         length_label = QLabel("min length:")
         control_row = flow_row(
             length_label,
@@ -646,7 +638,6 @@ class _TracksPane(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(3)
         layout.addWidget(control_row)
-        layout.addWidget(self._region_row)
         layout.addWidget(self._filter_section)
         layout.addWidget(self._plot_section)
         layout.addWidget(self._table_section, 1)
@@ -713,28 +704,6 @@ class _TracksPane(QWidget):
     def hidden_columns(self) -> list[str]:
         return [] if self.show_qc_columns() else self._qc_columns
 
-    _ALL_REGIONS = "All"
-
-    def set_region_choices(self, names: list[str]) -> None:
-        """Offer `names` (the loaded tracks' region classes) in the picker,
-        keeping the current pick if it survived; hidden with fewer than
-        two, where there is nothing to choose between."""
-        current = self._region_picker.currentText()
-        blocked = self._region_picker.blockSignals(True)
-        self._region_picker.clear()
-        self._region_picker.addItems([self._ALL_REGIONS, *names])
-        if current in names:
-            self._region_picker.setCurrentText(current)
-        self._region_picker.blockSignals(blocked)
-        self._region_row.setVisible(len(names) > 1)
-
-    def selected_region_class(self) -> Optional[str]:
-        """The region class picked, or None for all of them."""
-        if self._region_picker.count() <= 2:  # "All" plus at most one class
-            return None
-        text = self._region_picker.currentText()
-        return None if not text or text == self._ALL_REGIONS else text
-
     def filtered_track_ids(self) -> Optional[set]:
         """Track ids passing this pane's histogram cuts, or `None` for no
         cut. Read against the unfiltered joined table the host keeps
@@ -765,7 +734,6 @@ class _TracksPane(QWidget):
         self._qc_columns_checkbox.setChecked(False)
         self._qc_columns_checkbox.blockSignals(False)
         self._qc_columns = []
-        self.set_region_choices([])
         self.filters.set_filters(None)
         self.filters.set_source(None)
         self._model.clear()
@@ -1417,7 +1385,7 @@ class _PosteriorTab(QWidget):
         if self._analysis is None:
             return []
         ids = self.host.combined_filtered_track_ids()
-        groups = self.host.group_track_ids(ids) or {"all": ids}
+        groups = self.host.plot_groups(ids)
         panels = ensemble_panels(self._analysis, groups)
         if not panels:
             self._status.setText("no fitted tracks pass the current filters")
@@ -1445,7 +1413,7 @@ class _PosteriorTab(QWidget):
         analysis = self._analysis
         weight = self._length_weight.currentData()
         ids = self.host.combined_filtered_track_ids()
-        groups = self.host.group_track_ids(ids) or {"all": ids}
+        groups = self.host.plot_groups(ids)
         self._status.setText("splitting by track length…")
         style_status_label(self._status)
         worker = _length_worker(analysis, list(groups.values()), weight)
@@ -1469,7 +1437,7 @@ class _PosteriorTab(QWidget):
         self._status.setText("")
         style_status_label(self._status)
         ids = self.host.combined_filtered_track_ids()
-        groups = self.host.group_track_ids(ids) or {"all": ids}
+        groups = self.host.plot_groups(ids)
         panels = length_panels(analysis, groups, weight)
         if not panels:
             self._status.setText("no fitted tracks pass the current filters")
@@ -1791,12 +1759,188 @@ class _MapTab(QWidget):
         self._figure_window.show_figure(figure)
 
 
+def _same_folder(a: Optional[Path], b: Optional[Path]) -> bool:
+    if a is None or b is None:
+        return False
+    a, b = Path(a), Path(b)
+    try:
+        return a == b or a.resolve() == b.resolve()
+    except OSError:
+        return a == b
+
+
+class _RegionRow(QWidget):
+    """Which region the analysis is of, at the top of the widget where every
+    tab sits under it: `Region: [anterior proximal primary dendrite]`, and a
+    line saying how many tracks that is and where its analysis is saved.
+
+    Two kinds of choice share the menu:
+
+    - **Regions in the loaded tracks.** Tracks that span several region
+      classes (a session not saved yet, or a bundle of all regions
+      together) can be analyzed one region at a time: picking one restricts
+      every fit, plot, table row and saved population to its tracks (the
+      footer's "restrict to filtered" is about the filters, not this), or
+      all of them compared, one row per region in each figure.
+    - **The movie's other saved regions.** A movie saved within regions has
+      one bundle per region (`results/<region>/<movie>/`), each with its own
+      tracks and its own analysis. Picking another region's bundle asks the
+      experiment list to show it (`viewer.region_bundle_provider`) -- as its
+      "Results shown" does, out of sight behind this dock -- after asking
+      whether to drop an analysis that is not saved.
+
+    Hidden when there is nothing to say: a whole-field run with no regions."""
+
+    def __init__(self, host: "DiffusionAnalysisWidget") -> None:
+        super().__init__()
+        self.host = host
+        self._picked: Optional[str] = None
+        self._provider = None
+        self.combo = QComboBox()
+        self.combo.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        font = self.combo.font()
+        font.setBold(True)
+        self.combo.setFont(font)
+        self.combo.setToolTip(
+            "The region being analyzed: every fit, plot and saved number below is of\n"
+            "its tracks. Regions in the loaded tracks restrict the analysis to one of\n"
+            "them (or compare them all); the movie's other saved regions open that\n"
+            "region's own results bundle, with its own tracks and analysis."
+        )
+        self.combo.activated.connect(self._on_activated)
+        self.note = status_label("")
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 0, 0, 0)
+        label = QLabel("Region:")
+        label.setFont(font)
+        row.addWidget(label)
+        row.addWidget(self.combo, 1)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(1)
+        layout.addLayout(row)
+        layout.addWidget(self.note)
+        self.setVisible(False)
+
+    def picked_class(self) -> Optional[str]:
+        """The region class the analysis is restricted to, among several loaded; None for all of them."""
+        return self._picked
+
+    def reset(self) -> None:
+        """New tracks: analyze all of them until a region is picked."""
+        self._picked = None
+        self.refresh()
+
+    def _bundles(self) -> list[tuple[str, Path]]:
+        """The saved region bundles of the movie on screen, when the loaded tracks are that movie's."""
+        provider = region_bundle_provider(self.host.viewer)
+        if provider is not self._provider:
+            self._provider = provider
+            if provider is not None:
+                provider.region_bundles_changed.connect(self.refresh)
+        if provider is None or self.host._tracks_layer is None:
+            return []
+        bundles = provider.region_bundles()
+        result_dir = self.host.result_dir
+        if result_dir is not None and not any(_same_folder(folder, result_dir) for _name, folder in bundles):
+            return []  # tracks from another movie, or from outside the list
+        return bundles
+
+    def refresh(self) -> None:
+        host = self.host
+        classes = host.region_classes_loaded() if host.has_tracks else []
+        bundles = self._bundles() if host.has_tracks else []
+        result_dir = host.result_dir
+        if self._picked not in classes or len(classes) < 2:
+            self._picked = None
+        entries: list[tuple[str, tuple]] = []
+        if len(classes) > 1:
+            entries.append((f"all {len(classes)} regions, compared", ("all", None)))
+            entries += [(name, ("class", name)) for name in classes]
+            current = ("class", self._picked) if self._picked is not None else ("all", None)
+            others = [(name, folder) for name, folder in bundles if not _same_folder(folder, result_dir)]
+        else:
+            shown = next((name for name, folder in bundles if _same_folder(folder, result_dir)), None)
+            name = classes[0] if classes else shown
+            if name is None and not bundles:
+                self.setVisible(False)
+                return
+            entries.append((name or "whole field", ("here", None)))
+            current = ("here", None)
+            others = [(n, folder) for n, folder in bundles if not _same_folder(folder, result_dir)]
+        entries += [(f"{name} — its saved results", ("bundle", folder)) for name, folder in others]
+
+        blocked = self.combo.blockSignals(True)
+        self.combo.clear()
+        for text, data in entries:
+            self.combo.addItem(text, data)
+            if data[0] == "bundle":
+                self.combo.setItemData(self.combo.count() - 1, str(data[1]), Qt.ItemDataRole.ToolTipRole)
+        self.combo.setCurrentIndex([data for _text, data in entries].index(current))
+        self.combo.blockSignals(blocked)
+        self.setVisible(True)
+        self._update_note(classes, result_dir)
+
+    def _update_note(self, classes: list[str], result_dir: Optional[Path]) -> None:
+        base = self.host.base_track_df
+        n_all = base.height if base is not None else 0
+        ids = self.host.region_track_ids()
+        n = len(ids) if ids is not None else n_all
+        if len(classes) > 1 and self._picked is not None:
+            text = f"{n} of {n_all} tracks — the other regions are left out of every fit, plot and save"
+        elif len(classes) > 1:
+            text = f"{n_all} tracks from {len(classes)} regions — each figure has one row per region"
+        else:
+            text = f"{n_all} tracks"
+        if result_dir is not None:
+            text += f" · saved in {result_dir.parent.name}/{result_dir.name}"
+        elif len(classes) > 1:
+            text += (" · not saved yet: \"Save results\" in the experiment list writes one bundle per region,"
+                     " each then analyzed and saved on its own")
+        else:
+            text += " · not saved yet"
+        self.note.setText(text)
+        self.note.setToolTip(str(result_dir) if result_dir is not None else "")
+        style_status_label(self.note, "neutral" if result_dir is not None or len(classes) < 2 else "caution")
+
+    def _on_activated(self, index: int) -> None:
+        kind, value = self.combo.itemData(index)
+        if kind in ("all", "class"):
+            picked = value if kind == "class" else None
+            if picked != self._picked:
+                self._picked = picked
+                self.host.on_filters_changed()
+            self.refresh()
+            return
+        if kind != "bundle":
+            return
+        provider = region_bundle_provider(self.host.viewer)
+        name = self.combo.itemText(index).split(" — ")[0]
+        if self.host.analysis_unsaved and not self._confirm_drop(name):
+            self.refresh()
+            return
+        if provider is None or not provider.show_region_bundle(value):
+            self.refresh()  # stayed where it was
+
+    def _confirm_drop(self, name: str) -> bool:
+        answer = QMessageBox.question(
+            self,
+            "Analysis not saved",
+            f"The analysis on screen is not saved. Open {name!r} and drop it?\n\n"
+            "\"Save analysis\" first keeps it in this region's bundle.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        return answer == QMessageBox.StandardButton.Yes
+
+
 class DiffusionAnalysisWidget(QWidget):
     def __init__(self, napari_viewer) -> None:
         super().__init__()
         self.viewer = napari_viewer
 
         self._result_dir: Optional[Path] = None
+        self._analysis_unsaved = False
         self.pixel_size_um = 1.0
         self.dt_s = 1.0
         # Whether the two above came from a real calibration or are the
@@ -1877,6 +2021,7 @@ class DiffusionAnalysisWidget(QWidget):
         layer_row.addWidget(self._layer_combo, 1)
 
         self._source_label = status_label("no Tracks layer in this viewer")
+        self._region_row = _RegionRow(self)
 
         self._tracks_pane = _TracksPane(self)
         # Before the tabs: their Run buttons read the exposure it holds.
@@ -1888,6 +2033,8 @@ class DiffusionAnalysisWidget(QWidget):
         self._spatial_tab = SpatialSection(self)
         self._msd_tab = MSDTab(self)
         self._map_tab = _MapTab(self)
+        # Tracks along a path (a 1D run): the movie along each spline segment.
+        self._kymograph_tab = KymographTab(self)
 
         # Each page scrolls independently rather than the whole tab widget
         # scrolling: wrapping the QTabWidget itself would carry the tab bar
@@ -1895,6 +2042,7 @@ class DiffusionAnalysisWidget(QWidget):
         # exactly when you want to be able to switch away from it.
         tabs = QTabWidget()
         tabs.setDocumentMode(True)
+        tabs.addTab(scrolled(self._kymograph_tab), "Kymograph")
         tabs.addTab(scrolled(self._posterior_tab), "D")
         tabs.addTab(scrolled(self._fbm_tab), "α · D")
         tabs.addTab(scrolled(self._spatial_tab), "Spatial")
@@ -1902,17 +2050,19 @@ class DiffusionAnalysisWidget(QWidget):
         tabs.addTab(scrolled(self._map_tab), "Map")
         # In the order of the analysis: D, then alpha, then where the classes of D sit, with the classic MSD
         # as the comparison and the map to look at any per-track number.
+        tabs.setTabToolTip(0, "Tracks along a path (restrict to 1D): the particle movie along each spline "
+                              "segment, time down, with the tracks over it -- the first look at a 1D run")
         tabs.setTabToolTip(
-            0, "Per-track Brownian D likelihoods and the population of D (diffusionkit.gridpost) -- the standard"
+            1, "Per-track Brownian D likelihoods and the population of D (diffusionkit.gridpost) -- the standard"
         )
-        tabs.setTabToolTip(
-            1, "Per-track α and D_ref under fBm (diffusionkit.fbmpost); D_ref is not a Brownian D"
-        )
-        tabs.setTabToolTip(2, "Classes of D among the tracks and where they sit (diffusionkit.spatial), "
+        tabs.setTabToolTip(2, "Per-track α and D_ref under fBm (diffusionkit.fbmpost); D_ref is not a Brownian D")
+        tabs.setTabToolTip(3, "Classes of D among the tracks and where they sit (diffusionkit.spatial), "
                               "from the D run's likelihoods")
-        tabs.setTabToolTip(3, "Classic MSD analysis, per track and ensemble-averaged (diffusionkit.classic) "
+        tabs.setTabToolTip(4, "Classic MSD analysis, per track and ensemble-averaged (diffusionkit.classic) "
                               "-- a comparison, exposure treated as 0")
-        tabs.setTabToolTip(4, "Color each track's points in the viewer by a per-track value")
+        tabs.setTabToolTip(5, "Color each track's points in the viewer by a per-track value")
+        # D is where a 2D analysis starts; the Kymograph tab is there for a 1D one.
+        tabs.setCurrentIndex(1)
         # The run inputs the posterior tabs share sit above all the tabs.
         analysis_area = QWidget()
         analysis_layout = QVBoxLayout(analysis_area)
@@ -1980,6 +2130,7 @@ class DiffusionAnalysisWidget(QWidget):
         layout.setContentsMargins(6, 6, 6, 6)
         layout.setSpacing(4)
         layout.addLayout(layer_row)
+        layout.addWidget(self._region_row)
         layout.addWidget(self._source_label)
         layout.addWidget(splitter, 1)
         layout.addWidget(self._progress_bar)
@@ -2047,11 +2198,49 @@ class DiffusionAnalysisWidget(QWidget):
         (`_rebuild_track_table`) and what a fit run optionally restricts to
         (`diffkit_tracks_for_fit`)."""
         ids = self._passing_track_ids()
-        region = self._tracks_pane.selected_region_class()
+        region = self.selected_region_class()
         if region is not None and self._base_track_df is not None and "region_class" in self._base_track_df.columns:
             region_ids = set(self._base_track_df.filter(pl.col("region_class") == region)["track_id"].to_list())
             ids = region_ids if ids is None else (ids & region_ids)
         return ids
+
+    def selected_region_class(self) -> Optional[str]:
+        """The one region class the analysis is restricted to within tracks
+        that span several (`_RegionRow`), or None for all of them."""
+        return self._region_row.picked_class()
+
+    def region_track_ids(self) -> Optional[set]:
+        """The tracks of the region picked, or None when none is (all of them)."""
+        region = self.selected_region_class()
+        base = self._base_track_df
+        if region is None or base is None or "region_class" not in base.columns:
+            return None
+        return set(base.filter(pl.col("region_class") == region)["track_id"].to_list())
+
+    def region_classes_loaded(self) -> list[str]:
+        """The region classes the loaded tracks were linked in."""
+        return self._region_classes_loaded()
+
+    @property
+    def result_dir(self) -> Optional[Path]:
+        """The bundle the loaded tracks were read from (and the analysis saves to), or None."""
+        return self._result_dir
+
+    @property
+    def analysis_unsaved(self) -> bool:
+        """Whether a fit on screen ran since the bundle's analysis was last saved or reopened."""
+        return self._analysis_unsaved
+
+    def plot_groups(self, ids: Optional[set]) -> dict[str, Optional[set]]:
+        """The rows a figure draws for the tracks `ids` (None = all): one per
+        region class when they span several, else one named after the region
+        being analyzed -- so a single region's figures say which it is -- or
+        "all" when the tracks carry no region."""
+        groups = self.group_track_ids(ids)
+        if groups:
+            return groups
+        names = self.analyzed_region_names()
+        return {names[0] if len(names) == 1 else "all": ids}
 
     def group_track_ids(self, ids: Optional[set]) -> Optional[dict[str, set]]:
         """`{region class: its track ids}` restricted to `ids` (None = all),
@@ -2087,13 +2276,13 @@ class DiffusionAnalysisWidget(QWidget):
         return self._acquisition.run_exposure_s()
 
     def diffkit_tracks_for_fit(self) -> Optional[pl.DataFrame]:
-        """The tracks a fit should run on, honoring the footer's one
-        "restrict fits to filtered tracks" switch."""
+        """The tracks a fit should run on: the region picked above the tabs
+        (`_RegionRow`), and, with the footer's one "restrict fits to
+        filtered tracks" switch, the filters' cuts too."""
         if self._diffkit_tracks is None:
             return None
-        if not self._restrict_checkbox.isChecked():
-            return self._diffkit_tracks
-        ids = self.combined_filtered_track_ids()
+        # The region picked is what is being analyzed, switch or no switch.
+        ids = self.combined_filtered_track_ids() if self._restrict_checkbox.isChecked() else self.region_track_ids()
         if ids is None:
             return self._diffkit_tracks
         return self._diffkit_tracks.filter(pl.col("track_id").is_in(list(ids)))
@@ -2297,6 +2486,7 @@ class DiffusionAnalysisWidget(QWidget):
         self._map_color_by = None
         self._spatial_sources = {}
         self._current_track_id = None
+        self._analysis_unsaved = False
 
     def _clear_loaded_state(self) -> None:
         self._restore_previous_tracks_layer_if_synced()
@@ -2305,16 +2495,19 @@ class DiffusionAnalysisWidget(QWidget):
         self._tracks_layer = None
         self._layer_exposure_s = _UNSEEN
         self._diffkit_tracks = None
+        self._track_points = None
         self._tracks_df_px = None
         self._base_track_df = None
         self._qc_columns = []
         self._joined_track_df = None
+        self._kymograph_tab.reset()
         self._reset_analysis_state()
         self.pixel_size_um = 1.0
         self.dt_s = 1.0
         self.units_known = False
         self._source_label.setText("no Tracks layer in this viewer")
         style_status_label(self._source_label)
+        self._region_row.reset()
         self._tracks_pane.reset()
         self._posterior_tab.reset()
         self._fbm_tab.reset()
@@ -2394,10 +2587,12 @@ class DiffusionAnalysisWidget(QWidget):
             )
         )
         self._diffkit_tracks = tracks_to_diffusionkit_df(track_points_df, self.pixel_size_um, self.dt_s)
+        self._track_points = track_points_df  # for `saved_layouts` when a saved analysis is restored
         self._base_track_df, self._qc_columns = base_track_table(
             self._diffkit_tracks, track_points_df
         )
         self._update_source_label()
+        self._kymograph_tab.refresh(layer)
         # The exposure box follows the layer's record only when that record
         # changed (a new layer, or the image panel's override edited): a
         # filter redraw re-adopts the same layer, and must not wipe an
@@ -2433,8 +2628,10 @@ class DiffusionAnalysisWidget(QWidget):
             return
         # The bundle by name: its full path runs to several lines in a
         # dock, so it lives in the tooltip.
+        # A bundle saved within regions is `results/<region>/<movie>/`: the
+        # movie's name alone is the same for each of its regions.
         where = (
-            f"→ {self._result_dir.name}"
+            f"→ {self._result_dir.parent.name}/{self._result_dir.name}"
             if self._result_dir is not None
             else "(no results bundle — can't save)"
         )
@@ -2478,7 +2675,7 @@ class DiffusionAnalysisWidget(QWidget):
 
         self._tracks_pane.reset()
         self._tracks_pane.set_qc_columns(self._qc_columns)
-        self._tracks_pane.set_region_choices(self._region_classes_loaded())
+        self._region_row.reset()
         self._posterior_tab.reset()
         self._fbm_tab.reset()
         self._msd_tab.reset()
@@ -2499,6 +2696,7 @@ class DiffusionAnalysisWidget(QWidget):
         layer.events.properties.connect(self._on_tracks_layer_event)
 
         self._restore_saved_analysis()
+        self._analysis_unsaved = False  # what was just reopened is what is saved
         self._update_save_enabled()
 
     def _restore_saved_analysis(self) -> None:
@@ -2521,7 +2719,7 @@ class DiffusionAnalysisWidget(QWidget):
                 if "grid" in summary:  # a D posterior was saved, but not its likelihoods
                     self._show_saved_summary_only(None)
             else:
-                saved = restore_analysis(self._diffkit_tracks, **tables)
+                saved = restore_analysis(self._diffkit_tracks, **tables, layouts=self._saved_layouts())
                 self._posterior_tab.restore(saved)
                 if saved.msd is not None:
                     self._msd_tab.restore(saved.msd, MSDWindow.from_settings(saved.summary["msd"]))
@@ -2546,7 +2744,8 @@ class DiffusionAnalysisWidget(QWidget):
                     raise StaleAnalysisError("its per-track table is missing")
                 self._fbm_tab.restore(restore_fbm(self._diffkit_tracks, summary["alpha_D"], table,
                                                   load_loglik_alpha_D(self._result_dir),
-                                                  load_profile_alpha(self._result_dir)))
+                                                  load_profile_alpha(self._result_dir),
+                                                  layouts=self._saved_layouts()))
                 restored = summary
             except errors as exc:
                 self._fbm_tab.report_error(f"saved α · D fits not loaded: {exc} — Run to re-fit")
@@ -2560,6 +2759,17 @@ class DiffusionAnalysisWidget(QWidget):
             {col: tuple(bounds) for col, bounds in (record.get("ranges") or {}).items()},
         )
         self.on_filters_changed()
+
+    def _saved_layouts(self) -> list[pl.DataFrame]:
+        """The tracks at the arc-length offsets their bundle's spline was saved at, if not those it is read
+        back at (`diffusion.saved_layouts`): an analysis fitted on either is restored."""
+        points = getattr(self, "_track_points", None)
+        if points is None:
+            return []
+        try:
+            return saved_layouts(points, self._result_dir, self.pixel_size_um, self.dt_s)
+        except (OSError, KeyError, ValueError):
+            return []
 
     def _show_saved_summary_only(self, reason: Optional[Exception]) -> None:
         summary = load_diffusion_summary(self._result_dir)
@@ -2593,7 +2803,7 @@ class DiffusionAnalysisWidget(QWidget):
             return
         self._adopt_track_table(layer, track_points_df)
         self._tracks_pane.set_qc_columns(self._qc_columns)
-        self._tracks_pane.set_region_choices(self._region_classes_loaded())
+        self._region_row.refresh()
         self._rebuild_track_table()
         self._update_spatial_map_layer()
         self._map_tab.refresh_map_histogram()
@@ -2601,6 +2811,11 @@ class DiffusionAnalysisWidget(QWidget):
         self._fbm_tab.refresh()
         self._msd_tab.refresh()
         self._update_save_enabled()
+
+    def analyzed_region_names(self) -> list[str]:
+        """The region classes the analysis covers: the one picked, else every one loaded."""
+        picked = self.selected_region_class()
+        return [picked] if picked is not None else self._region_classes_loaded()
 
     def _region_classes_loaded(self) -> list[str]:
         """The region classes the loaded tracks were linked in."""
@@ -2681,6 +2896,7 @@ class DiffusionAnalysisWidget(QWidget):
             prefer_y="track_length",
         )
         self._map_tab.on_spatial_source_registered("D_mean_um2_s")
+        self._analysis_unsaved = True
         self._update_save_enabled()
 
     def set_msd_results(self, msd_df: pl.DataFrame, window: MSDWindow) -> None:
@@ -2692,6 +2908,7 @@ class DiffusionAnalysisWidget(QWidget):
         self.register_spatial_source("msd", msd_df)
         self._rebuild_track_table()
         self._map_tab.on_spatial_source_registered()
+        self._analysis_unsaved = True
         self._update_save_enabled()
 
     def set_fbm_results(self, analysis: FbmAnalysis) -> None:
@@ -2703,6 +2920,7 @@ class DiffusionAnalysisWidget(QWidget):
         self.register_spatial_source("fbm", columns.select(numeric))
         self._rebuild_track_table()
         self._map_tab.on_spatial_source_registered("alpha_hat")
+        self._analysis_unsaved = True
         self._update_save_enabled()
 
     def set_spatial_results(self, s) -> None:
@@ -2712,6 +2930,7 @@ class DiffusionAnalysisWidget(QWidget):
         self.register_spatial_source("spatial", spatial_columns(s))
         self._rebuild_track_table()
         self._map_tab.on_spatial_source_registered("spatial_class")
+        self._analysis_unsaved = True
         self._update_save_enabled()
 
     def register_spatial_source(self, name: str, df: pl.DataFrame) -> None:
@@ -3133,7 +3352,12 @@ class DiffusionAnalysisWidget(QWidget):
         # class when there are several, and by spatial class.
         ids = self.combined_filtered_track_ids()
         by_class = self.group_track_ids(ids)
-        extra = {"tracks_summary_filters": self._summary_filter_record(), "packages": _analysis_packages()}
+        extra = {
+            "tracks_summary_filters": self._summary_filter_record(),
+            "packages": _analysis_packages(),
+            # Which region(s) this is the analysis of: a bundle saved within regions holds one.
+            "regions_analyzed": self.analyzed_region_names(),
+        }
         analysis, fbm, spatial = self._posterior, self._fbm, self._spatial
         msd = self._msd_window if self._msd_df is not None else None
         result_dir = self._result_dir
@@ -3144,9 +3368,11 @@ class DiffusionAnalysisWidget(QWidget):
             summary, tables = analysis_outputs(
                 analysis, fbm, spatial, ids, by_class, msd=msd, result_id=result_dir.name,
                 pixel_size_um=self.pixel_size_um, frame_shape_px=frame_shape_px(result_dir),
+                path_network=bundle_network(result_dir),
             )
             summary.update(extra)
             write_diffusion_results(result_dir, tracks_summary=table, summary=summary, **tables)
+            self._analysis_unsaved = False
             self._posterior_tab.report_saved(f"saved {table.height} tracks' analysis to {result_dir.name}/")
             if fbm is not None:
                 self._fbm_tab.refresh()  # the α populations it shows may have just been computed

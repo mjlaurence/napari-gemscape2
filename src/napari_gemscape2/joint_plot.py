@@ -553,6 +553,8 @@ def _plot_msd_rows(panels: list[dict], title: str) -> Figure:
         inside = np.arange(len(tau)) < k
         inside_log = np.arange(len(tau)) < m
         lin, pw = p["linear"], p["power_law"]
+        # MSD = 2 d D tau: 4 D tau in 2D, 2 D tau along a path (`dims` 1).
+        c = 2 * p.get("dims", 2)
         per_track = p.get("unit") == "pairs"
         curve = "track MSD" if per_track else "ensemble MSD"
         ax_lin, ax_log = axes[row]
@@ -565,9 +567,9 @@ def _plot_msd_rows(panels: list[dict], title: str) -> Figure:
         D = lin.get("D_um2_s")
         if D is not None and p["offset"] == "fit" and lin.get("offset_um2") is not None:
             t = np.concatenate([[0.0], tau])
-            _fit_line(ax_lin, t, 4 * D * t + lin["offset_um2"], k + 1, _SHARED_COLOR, "-", "linear (D), fitted offset")
+            _fit_line(ax_lin, t, c * D * t + lin["offset_um2"], k + 1, _SHARED_COLOR, "-", "linear (D), fitted offset")
         elif D is not None:
-            _fit_line(ax_lin, tau, 4 * D * tau + off, k, _SHARED_COLOR, "-", "linear (D), SDs' offset")
+            _fit_line(ax_lin, tau, c * D * tau + off, k, _SHARED_COLOR, "-", "linear (D), SDs' offset")
         text = [f"D = {_with_interval(D, lin.get('D_um2_s_lo'), lin.get('D_um2_s_hi'))} µm²/s"]
         if p["offset"] == "fit" and D is not None:
             sigma = _with_interval(_nm(lin.get("localization_sd_um")), _nm(lin.get("localization_sd_um_lo")),
@@ -577,7 +579,7 @@ def _plot_msd_rows(panels: list[dict], title: str) -> Figure:
         if check.get("D_um2_s") is not None and check.get("offset_um2") is not None:
             # Drawn from τ = 0, where it meets its intercept: the offset it fitted.
             t = np.concatenate([[0.0], tau])
-            _fit_line(ax_lin, t, 4 * check["D_um2_s"] * t + check["offset_um2"], k + 1, _MUTED_INK, ":",
+            _fit_line(ax_lin, t, c * check["D_um2_s"] * t + check["offset_um2"], k + 1, _MUTED_INK, ":",
                       "linear, fitted offset (check)")
             sigmas = [f"SDs {_nm(check['sigma_sds_um']):.0f} nm"] if check.get("sigma_sds_um") is not None else []
             sigmas.append(f"intercept {_nm(check['localization_sd_um']):.0f} nm"
@@ -602,7 +604,7 @@ def _plot_msd_rows(panels: list[dict], title: str) -> Figure:
                     curve)
         K, alpha = pw.get("K_um2_s_alpha"), pw.get("alpha")
         if K is not None and alpha is not None:
-            _fit_line(ax_log, tau, 4 * K * tau**alpha, m, _DECONVOLVED_COLOR, "--", "power law (α)")
+            _fit_line(ax_log, tau, c * K * tau**alpha, m, _DECONVOLVED_COLOR, "--", "power law (α)")
         ax_log.set_xscale("log")
         ax_log.set_yscale("log")
         _plain_log_ticks(ax_log)
@@ -621,6 +623,113 @@ def _plot_msd_rows(panels: list[dict], title: str) -> Figure:
         if row == 0:
             for ax in (ax_lin, ax_log):
                 ax.legend(fontsize=7, frameon=False, loc="lower right")
+    for ax in axes[-1]:
+        ax.set_xlabel("lag τ (s)", fontsize=9)
+    fig.suptitle(title, fontsize=8, x=0.01, ha="left", color=_MUTED_INK)
+    return fig
+
+
+_ALONG_COLOR = _SHARED_COLOR
+_ACROSS_COLOR = _DECONVOLVED_COLOR
+
+
+def _direction_curve(ax_lin, ax_log, p: dict, color: str, label: str) -> tuple[list[str], list[str]]:
+    """One direction's MSD (a `diffusion.ensemble_msd_panels` or `msd_track_panel` dict, `dims` 1) on the
+    linear and log-log axes of `plot_msd_along_across`, in `color`: points filled inside each fit's window
+    and hollow past it, D's linear fit and alpha's power law. Returns the two axes' lines of text."""
+    tau, msd, se, off = p["tau_s"], p["msd_um2"], p["se_um2"], p["offset_um2"]
+    k = min(p["n_points"], len(tau))
+    m = min(p.get("alpha_points", k), len(tau))
+    lin, pw = p["linear"], p["power_law"]
+    c = 2 * p.get("dims", 1)
+    se = np.asarray(se, float)
+
+    def points(ax, t, y, err, inside):
+        for mask, face in ((inside, color), (~inside, "white")):
+            if mask.any():
+                e = err[..., mask] if np.ndim(err) else None
+                ax.errorbar(t[mask], y[mask], yerr=None if e is None or np.isnan(e).all() else e, fmt="o", ms=4,
+                            color=color, mfc=face, mec=color, ecolor=color, elinewidth=0.7, capsize=0, zorder=3,
+                            label=label if mask is inside else None)
+
+    points(ax_lin, tau, msd, se, np.arange(len(tau)) < k)
+    D = lin.get("D_um2_s")
+    if D is not None and p["offset"] == "fit" and lin.get("offset_um2") is not None:
+        t = np.concatenate([[0.0], tau])
+        _fit_line(ax_lin, t, c * D * t + lin["offset_um2"], k + 1, color, "-", None)
+    elif D is not None:
+        _fit_line(ax_lin, tau, c * D * tau + off, k, color, "-", None)
+    lin_text = [f"{label}: D = {_with_interval(D, lin.get('D_um2_s_lo'), lin.get('D_um2_s_hi'))} µm²/s"]
+    lin_text += _fit_problem(lin)
+
+    net = msd - off
+    keep = net > 0
+    points(ax_log, tau[keep], net[keep], np.array([np.minimum(se, 0.999 * net)[keep], se[keep]]),
+           (np.arange(len(tau)) < m)[keep])
+    K, alpha = pw.get("K_um2_s_alpha"), pw.get("alpha")
+    if K is not None and alpha is not None:
+        _fit_line(ax_log, tau, c * K * tau**alpha, m, color, "--", None)
+    log_text = [f"{label}: α = {_with_interval(alpha, pw.get('alpha_lo'), pw.get('alpha_hi'), '.2f')}"]
+    if label == "across":
+        # Across the path an alpha near (or a hair under) 0 is the curve levelling off, the expected
+        # result for a particle held to the dendrite's width -- not a failed fit.
+        if pw.get("status") != "nonphysical":
+            log_text += _fit_problem(pw)
+        last = net[-min(3, len(net)):]
+        if np.isfinite(last).all():
+            level = float(np.mean(last))
+            width = f" (width ≈ {np.sqrt(6 * level):.2g} µm if held evenly)" if level > 0 else ""
+            log_text.append(f"across, last {len(last)} lags: {level:.3g} µm²{width}")
+    else:
+        log_text += _fit_problem(pw)
+    return lin_text, log_text
+
+
+def plot_msd_along_across(rows: list[tuple[dict, dict]], title: str | None = None) -> Figure:
+    """A 1D run's MSD projected along the path and across it, one row per group (or the one selected
+    track): each `(along, across)` pair of panels from `diffusion.ensemble_msd_panels` (dims 1) or
+    `diffusion.msd_track_panel`, overlaid on linear axes with D's fits and on log-log axes, net of each
+    direction's own localization offset, with alpha's. Along the path is each displacement's change in arc
+    length; across it, its change in the signed offset off the spline. Free diffusion along a dendrite with
+    the particle held to its width shows as the along curve rising while the across one levels off (alpha
+    across well under 1). Fit windows and bars as in `plot_ensemble_msd`."""
+    per_track = rows[0][0].get("unit") == "pairs"
+    if title is None:
+        offset_rule = "offset fitted (intercept)" if rows[0][0]["offset"] == "fit" else "offset from the SDs"
+        what = "Time-averaged MSD of one track" if per_track else "Ensemble-averaged MSD, pair-weighted"
+        bars = ("no error bars: a track's lags share their displacements" if per_track
+                else f"bars ±1 SEM over tracks · fit intervals {rows[0][0]['level']:.0%}, bootstrap over tracks")
+        title = (f"{what}, along and across the path · {offset_rule} · exposure treated as 0 (no blur model)\n"
+                 f"{bars} · filled points inside each fit's window")
+    fig = Figure(figsize=(8.6, 0.8 + 2.8 * len(rows)), layout="constrained")
+    axes = fig.subplots(len(rows), 2, sharex="col", squeeze=False)
+    for row, (along, across) in enumerate(rows):
+        ax_lin, ax_log = axes[row]
+        for ax in (ax_lin, ax_log):
+            _style_axis(ax)
+        lin_text, log_text = [], []
+        for panel, color, label in ((along, _ALONG_COLOR, "along"), (across, _ACROSS_COLOR, "across")):
+            a, b = _direction_curve(ax_lin, ax_log, panel, color, label)
+            lin_text += a
+            log_text += b
+        ax_lin.text(0.02, 0.97, "\n".join(lin_text), transform=ax_lin.transAxes, va="top", ha="left", fontsize=8,
+                    color=_INK)
+        ax_log.text(0.02, 0.97, "\n".join(log_text), transform=ax_log.transAxes, va="top", ha="left", fontsize=8,
+                    color=_INK)
+        ax_lin.set_xlim(left=0)
+        ax_lin.set_ylim(bottom=0)
+        ax_lin.set_ylabel("MSD (µm²)", fontsize=9)
+        name = along["name"].replace(" (along the path)", "")
+        size = f"{along['n_frames']} frames" if per_track else f"{along['n_tracks']} tracks"
+        ax_lin.set_title(f"{name} · {size} · D: first {along['n_points']} lags", fontsize=9, loc="left", color=_INK)
+        ax_log.set_xscale("log")
+        ax_log.set_yscale("log")
+        _plain_log_ticks(ax_log)
+        ax_log.set_ylabel("MSD − offset (µm²)", fontsize=9)
+        ax_log.set_title(f"α: first {along.get('alpha_points', along['n_points'])} lags", fontsize=9, loc="left",
+                         color=_INK)
+        if row == 0:
+            ax_lin.legend(fontsize=7, frameon=False, loc="lower right")
     for ax in axes[-1]:
         ax.set_xlabel("lag τ (s)", fontsize=9)
     fig.suptitle(title, fontsize=8, x=0.01, ha="left", color=_MUTED_INK)

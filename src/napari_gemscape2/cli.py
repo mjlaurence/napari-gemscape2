@@ -335,7 +335,7 @@ def pool(
     config: Path = typer.Argument(..., help="The same TOML config diffusion ran"),
 ) -> None:
     """Pool the saved diffusion analyses of CONFIG's bundles by sample: each sample's movies in one D
-    population (log-normal, deconvolved, shared D; per movie too where a sample has several), and
+    population (log-normal, deconvolved, shared D; per replicate too where a sample has several), and
     optionally the ensemble-averaged MSD. Samples are not compared here: the written (mu, sigma) draws
     are for that, outside.
 
@@ -347,6 +347,9 @@ def pool(
         [[inputs]]
         path = "data/wt_1.tif"
         sample = "wt"           # replicates share it; default: the bundle's own name
+        replicate = "worm2_pp"  # optional: movies sharing it are merged into one replicate (two focal planes
+                                # of one worm's field), not counted as two; default: the bundle is its own
+        # result_id = "<region>/<movie>" reads a bundle saved within a region (results/<region>/<movie>/)
         spatial_class = 1       # optional: only this saved spatial class's tracks (by their neighbours'
                                 # class). Classes are numbered per movie: match them across movies yourself,
                                 # and list a movie once per class to pool its classes into different samples.
@@ -383,7 +386,8 @@ def pool(
     for entry in cfg["inputs"]:
         result_dir = _result_dir(entry, results_root)
         try:
-            bundles.append(load_pooled_bundle(result_dir, entry.get("sample"), entry.get("spatial_class")))
+            bundles.append(load_pooled_bundle(result_dir, entry.get("sample"), entry.get("spatial_class"),
+                                              entry.get("replicate"), entry.get("result_id")))
         except (ValueError, OSError) as exc:
             problems.append(f"[{result_dir.name}] {exc}")
     if problems:
@@ -399,7 +403,49 @@ def pool(
         typer.echo(f"  ! {exc}")
         raise typer.Exit(code=1) from exc
     write_pool(out_dir, result)
-    typer.echo(f"  -> {out_dir}  ({len(result.summary['samples'])} samples, {len(bundles)} bundles)")
+    typer.echo(f"  -> {out_dir}  ({len(result.summary['samples'])} samples, "
+               f"{len(result.summary['replicates'])} replicates, {len(bundles)} bundles)")
+
+
+@app.command("check")
+def check(
+    folder: Path = typer.Argument(..., help="A folder of movies, a results folder, or one bundle"),
+    region: Optional[str] = typer.Option(
+        None, "--region", help='One region\'s bundles only (its results folder\'s name, e.g. "cell body")'
+    ),
+    all_bundles: bool = typer.Option(False, "--all", help="List sound bundles too"),
+) -> None:
+    """Read back every results bundle under FOLDER (or one region's) and report the broken and out-of-date
+    ones, and those whose movie is gone (see `bundle_check`). Writes nothing. Exits 1 when any bundle is broken
+    or has no movie."""
+    from napari_gemscape2 import bundle_check
+
+    folder = folder.expanduser()
+    if not folder.is_dir():
+        raise typer.BadParameter(f"no folder at {folder}", param_hint="FOLDER")
+    root = bundle_check.results_root(folder)
+    if region is not None:
+        known = bundle_check.regions(root)
+        if region not in known:
+            raise typer.BadParameter(
+                f"no region {region!r} under {root}; there are: {', '.join(repr(r) for r in known) or 'none'}",
+                param_hint="--region",
+            )
+        typer.echo(f"region {region!r}")
+    report = bundle_check.check_folder(root, region=region)
+    if not report:
+        typer.echo(f"no results bundles under {folder}")
+        return
+    folder = root
+    for line in bundle_check.report_lines(report, folder):
+        typer.echo(line)
+    if all_bundles:
+        for bundle in sorted(b for b, problems in report.items() if not problems):
+            typer.echo(f"{bundle.relative_to(folder).as_posix() or '.'}  [sound]")
+    typer.echo(bundle_check.summary_line(report))
+    n = bundle_check.counts(report)
+    if n[bundle_check.BROKEN] or n[bundle_check.ORPHAN]:
+        raise typer.Exit(code=1)
 
 
 @app.command("view")

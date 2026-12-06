@@ -52,7 +52,8 @@ from diffusionkit.fbmpost import shared_alpha as dk_shared_alpha
 from diffusionkit.fbmpost.population import informative_range
 from scipy.stats import chi2
 
-from napari_gemscape2.diffusion import LEVEL, MIN_FRAMES, StaleAnalysisError, floor_band, tracks_fingerprint
+from napari_gemscape2 import path1d
+from napari_gemscape2.diffusion import LEVEL, MIN_FRAMES, StaleAnalysisError, fitted_tracks_match, floor_band, tracks_fingerprint
 
 # The per-track columns a run adds to the tracks pane and `tracks_summary.csv`.
 FBM_SCHEMA = {
@@ -211,7 +212,25 @@ def analyze_fbm(
         result = dk_analyze_fbm(tracks, acquisition, options, **kw)
     fits = result.fits.rename(_RENAME).select("n_frames", *FBM_SCHEMA.keys()).cast(FBM_SCHEMA)
     profiles = result.profiles if len(result.profiles.track_ids) else None
-    return FbmAnalysis(fits, acquisition, options, tracks_fingerprint(tracks), joint, _cropped(result.likelihoods),
+    likelihoods = result.likelihoods
+    if path1d.is_1d_table(tracks):
+        # diffusionkit's D_ref floor averages both axes' SDs; a 1D track's is its path axis's alone.
+        floors = path1d.localization_floor_1d(tracks, options.tau_ref_s)
+        fits = (
+            fits.join(floors, on="track_id", how="left")
+            .with_columns(
+                pl.when(pl.col("D_ref_floor_um2_s").is_not_null()).then(pl.col("floor_um2_s")).otherwise(None)
+                .alias("D_ref_floor_um2_s")
+            )
+            .drop("floor_um2_s")
+        )
+        lookup = dict(zip(floors["track_id"].to_list(), floors["floor_um2_s"].to_list()))
+        likelihoods = JointLikelihoods(
+            likelihoods.track_ids, likelihoods.n_frames,
+            np.array([lookup[int(i)] for i in likelihoods.track_ids], dtype=float),
+            likelihoods.alphas, likelihoods.log10_D_ref, likelihoods.loglik, likelihoods.tau_s, likelihoods.tau_ref_s,
+        )
+    return FbmAnalysis(fits, acquisition, options, tracks_fingerprint(tracks), joint, _cropped(likelihoods),
                        profiles)
 
 
@@ -483,21 +502,21 @@ def _likelihoods_from(table: pl.DataFrame, tau_s: float, tau_ref_s: float) -> Jo
 
 
 def restore_fbm(tracks: pl.DataFrame, record: dict, tracks_summary: pl.DataFrame,
-                loglik: Optional[pl.DataFrame] = None, profiles: Optional[pl.DataFrame] = None) -> FbmAnalysis:
+                loglik: Optional[pl.DataFrame] = None, profiles: Optional[pl.DataFrame] = None,
+                layouts=()) -> FbmAnalysis:
     """A saved alpha-D run back from `diffusion_summary.json`'s "alpha_D" entry,
     `tracks_summary.csv`'s columns and, when saved, `loglik_alpha_D.parquet`
     (`loglik_long_table`; without it the run has no population) and
     `profile_alpha.parquet` (`profile_long_table`; without it, no shared alpha). Raises
     `StaleAnalysisError` unless its tracks are, vertex for vertex, among
-    `tracks` (as `diffusion.restore_analysis`)."""
+    `tracks`, or of one of `layouts` (as `diffusion.restore_analysis`)."""
     if "fbm_status" not in tracks_summary.columns:
         raise StaleAnalysisError("its per-track table has no alpha-D columns")
     if "alpha_grid" not in record:
         raise StaleAnalysisError("it was saved by an earlier α · D version (grid posteriors): Run to re-fit")
     ran = tracks_summary.filter(pl.col("fbm_status").is_not_null())
     fit_ids = ran["track_id"].cast(pl.Int64)
-    fitted = tracks.filter(pl.col("track_id").is_in(fit_ids.implode()))
-    if fitted["track_id"].n_unique() != fit_ids.n_unique() or tracks_fingerprint(fitted) != record.get("tracks_sha256"):
+    if not fitted_tracks_match(tracks, fit_ids, record.get("tracks_sha256"), layouts):
         raise StaleAnalysisError("its tracks differ from the ones loaded (re-tracked or rescaled since)")
     a_min, a_max, n_a = record["alpha_grid"]
     options = FbmPostOptions(min_frames=record["min_frames"], level=record["lr_level"], tau_ref_s=record["tau_ref_s"],

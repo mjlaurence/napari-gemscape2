@@ -111,8 +111,11 @@ def plot_class_map(
     title: Optional[str] = None,
 ) -> Figure:
     """Where the classes are. `shape_px` (H, W) frames the field of view (else the tracks' extent);
-    `labels`/`region_classes` outline the regions. Axes in µm (the run's positions are)."""
+    `labels`/`region_classes` outline the regions. Axes in µm (the run's positions are). A 1D run, whose
+    positions are arc lengths along the path (every y 0), is drawn along it (`plot_class_map_along_path`)."""
     xy = s.xy_um
+    if len(xy) and not np.any(xy[:, 1]):
+        return plot_class_map_along_path(s, title)
     if shape_px is not None and pixel_size_um:
         h, w = shape_px
         extent = (-0.5 * pixel_size_um, (w - 0.5) * pixel_size_um, -0.5 * pixel_size_um, (h - 0.5) * pixel_size_um)
@@ -239,3 +242,41 @@ def plot_class_populations(
                  fontsize=10, x=0.01, ha="left", color=_INK)
     return fig
 
+
+
+def plot_class_map_along_path(s: SpatialAnalysis, title: Optional[str] = None) -> Figure:
+    """A 1D run's classes along the path: each class's probability against the distance along the network
+    (segments laid end to end, `path1d.PathSettings.segment_gap_px` apart), from the tracks' neighbours, blank
+    beyond `FIELD_REACH` typical spacings; below, each track at its mean arc length in its own class."""
+    x = s.xy_um[:, 0]
+    pad = 0.02 * float(np.ptp(x) or 1.0)
+    grid = np.linspace(x.min() - pad, x.max() + pad, 1200)
+    p, dist = s.field(np.column_stack([grid, np.zeros_like(grid)]))
+    far = dist > FIELD_REACH * s.typical_spacing_um()
+    fig = Figure(figsize=(8.0, 3.8), layout="constrained")
+    top, bottom = fig.subplots(2, 1, sharex=True, height_ratios=[3, 1])
+    for ax in (top, bottom):
+        _style(ax)
+    if s.patterned:
+        for k in range(s.n_classes):
+            pk = np.where(far, np.nan, p[:, k])
+            top.plot(grid, pk, color=class_color(k + 1), lw=1.4, label=f"class {k + 1}")
+    top.set_ylim(-0.02, 1.02)
+    top.set_ylabel("class probability", fontsize=8, color=_MUTED_INK)
+    cls = s.columns()["spatial_class"].to_numpy()
+    jitter = np.random.default_rng(0).uniform(-0.3, 0.3, len(x))
+    bottom.scatter(x, cls + jitter, s=6, c=[class_color(int(c)) for c in cls], edgecolors="none")
+    bottom.set_yticks(range(1, s.n_classes + 1))
+    bottom.set_ylabel("track's class", fontsize=8, color=_MUTED_INK)
+    bottom.set_xlabel(f"distance along the path ({units.UM}, segments end to end)", fontsize=9)
+    if s.null is None:
+        verdict = "one class: no map" if s.n_classes == 1 else "no pattern test run: no map"
+    elif s.patterned:
+        verdict = f"spatial pattern along the path: neighbour gain {s.null.gain:.1f} nats, p = {s.null.p:.2g}"
+        top.legend(fontsize=7, frameon=False, loc="upper right")
+    else:
+        verdict = f"no spatial pattern (p = {s.null.p:.2g}): the classes are a mixture with no places"
+    head = f"{title} · " if title else ""
+    top.set_title(f"{head}{len(x)} tracks, {s.n_classes} classes, neighbours along the path\n{verdict}",
+                  fontsize=8, loc="left", color=_INK)
+    return fig

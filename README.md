@@ -235,6 +235,156 @@ run measured (PSF sigma, the linked steps' rms, the MSD estimate of D). Under
 from the commit recorded when the package was installed from git. It is `null`
 for a release wheel (spotsolve's), whose version says which release it is.
 
+### Checking bundles: `gemscape2 check` and **Check…**
+
+Every file of a bundle is saved whole or not at all: it is written to a hidden
+temporary file beside it (`.tracks.partial.parquet`) and renamed over the old
+one only once it is complete. A crash, a full disk or a drive unplugged
+mid-save leaves the previous file as it was. The manifest (and, for an
+analysis, `diffusion_summary.json`) is written last.
+
+A bundle can still stop making sense through ordinary saves, because each
+save rewrites only its own files:
+
+- **Save detections** removes `tracks.parquet`, since those tracks were
+  linked from the detections it replaces. A diffusion analysis saved earlier
+  stays behind with no tracks beside it.
+- **Save results** after re-tracking replaces the tracks, and the saved
+  analysis was fitted on the old ones.
+
+Either save now says so on its status line, in amber: *its saved diffusion
+analysis no longer matches: Run and Save analysis again*.
+
+To find such bundles before anything downstream uses them, run
+
+```
+gemscape2 check "/Volumes/T7/PVD GEMs Dendrites/WT Day 1"
+```
+
+or press **Check…** in the experiment list. Both read back every bundle under
+the folder (`results/`, each region's folder, each movie's mask), change
+nothing, and list the problems below.
+
+Like **Pool…**, **Check…** works one region at a time. Its **Region** menu
+lists each region folder ("cell body", "anterior proximal primary dendrite",
+and so on), *movies' own folders* (whole-field results and the painted
+masks), and *All regions*. It opens on the region on screen, and *Check
+again* re-reads a region after you have re-run it. From the command line,
+use `gemscape2 check FOLDER --region "cell body"`. The problems it lists:
+
+- **broken**: a file that can't be read (truncated or damaged), a table
+  missing a column it must have, or a file missing beside the ones that need
+  it: tracks under a saved analysis, `splines.h5` under 1D tracks, or
+  `tracks_1d.parquet` that doesn't match `tracks.parquet`. Re-run what wrote
+  it: Track and *Save results*, then the analysis.
+- **no movie**: every file reads, but the bundle's movie is no longer in the
+  folder because it was renamed, moved or deleted. Such a bundle can't be
+  re-run, and Batch and Pool leave it out. A movie renamed after it was
+  analyzed leaves its old bundle beside the one under its new name. When the
+  two have the same numbers of detections and tracks, the report names the
+  copy and says to delete the old folder.
+- **out of date**: every file reads, but the analysis was fitted on other
+  tracks than those saved now. **Run** and **Save analysis** again, or
+  include the movie in a batch.
+- **note**: a temporary file left by a save that never finished. The file it
+  was replacing is intact, and the temporary file is safe to delete.
+
+`gemscape2 check` exits with 1 when any bundle is broken or has no movie, so a script can
+stop before pooling. `--all` lists the sound bundles too. **Check…** has
+*Copy report* for the same text. **Pool…** runs the analysis part of the same
+check on each movie of the region it shows.
+
+## Diffusion along a path (1D)
+
+For particles that move along a structure -- GEMs in a PVD dendrite -- the
+experiment is two files: the particle movie, analyzed as in 2D, and an image of
+the path (the dendrite's red channel). **restrict to 1D**, beside "restrict to
+regions" on the Detect tab, analyzes the movie along that path:
+
+1. Switching it on opens a file dialog in the movie's folder, with the movie's
+   `*red*` namesake selected if there is one (`worm3_0001.nd2` →
+   `worm3_red.nd2`: channel and numbering suffixes are stripped, then a prefix
+   or close fuzzy match is accepted, as `gems_pvddendrites_workflow.py` matched
+   them). The path image is shown as a red layer under the regions, and a
+   regions layer is made ready to paint, which also switches "restrict to
+   regions" on.
+2. Paint over the dendrite on the regions layer, as for any region (name it in
+   the table: its name is its results folder). The path image is thresholded
+   once (CLAHE, a Meijering ridge filter at scales 1-9 px, Sauvola's local
+   threshold above the 70th percentile of the ridge response, pieces under 75
+   or over 50000 px dropped). Press **Fit** when the painting is done: the
+   dendrite inside each painted region is traced (about a second per region)
+   and drawn on the "splines" layer. Painting, or changing a setting, only
+   dims the spline as out of date until Fit is pressed again, so painting is
+   never held up; Detect traces it anyway, on the mask as it is then. The
+   tracer is one of:
+   - **skeleton** (the default): the threshold, its one-pixel hairs shaved
+     off, is thinned to a skeleton and read as a graph of branches and
+     junctions; end branches under 25 px are pruned as spurs. Short breaks in
+     the threshold are bridged along the brightest route through the painted
+     region -- only a gap of at most "bridge ≤ px" (60 px, about 4 µm), along
+     a nearly straight route that continues the pieces on both sides (within
+     35°; 20° onto the side of a piece) and is brighter than the background
+     beside it. Those rules were set on the WT day-1 dendrite masks: they keep
+     breaks along one dendrite and refuse jumps to a cell body, to a
+     neighbouring dendrite, or along long stretches of faint signal. Branches
+     that continue straight through a junction are one strand (a primary stays
+     whole through its branch points, each branch its own segment). Each strand
+     is then centred to sub-pixel accuracy: a Gaussian is fitted across the
+     dendrite at every point (averaging along the strand where it is faint) and
+     the point moved to its centre, which also measures the dendrite's width.
+     On synthetic dendrites at the WT images' noise this is ~0.3 px RMS from the
+     true centre line, against ~0.9 px for the centre line below, and it follows
+     curls and U-turns that the centre line cannot. Bridged stretches are drawn
+     orange on the "splines" layer and dashed in `splines.png`, junctions
+     circled.
+   - **centre line**: every connected piece of dendrite gets a smoothing
+     spline through its strip centroids, cut into segments wherever it leaves
+     the dendrite -- the `gems_pvddendrites_workflow.py` pipeline, with the
+     painted regions as its mask ("smooth" and "gap px" are its settings).
+
+   A region the threshold finds nothing in is traced on the painted pixels
+   themselves. The spline is drawn as a "splines" layer and saved beside the
+   mask as `results/<movie>/splines.h5` (the old `*_splines.h5` layout, so
+   `spline_projection.py` still reads it; a skeleton trace adds each segment's
+   bridged points and widths, and the junctions), with `path.json` recording
+   the path image and the settings. "band px" is the kymograph band.
+3. Detect as in 2D, restricted to the painted regions. Track links in 2D, then
+   projects every track onto the spline: each track goes on the segment most of
+   its points are nearest, and each point gets its arc length along it
+   (continuous, so a step's change in arc length is the step projected onto the
+   local tangent, `spline_projection.py`'s `d_spline`), the localization SD
+   along the tangent, and its distance off the spline. The Track tab's
+   `mean_path_dist_px` filter cuts tracks that sit off the dendrite.
+4. *Save results* writes, per region, the raw 2D tracks (`tracks.parquet`), the
+   1D projection (`tracks_1d.parquet`: `path_segment`, `path_s_px`/`_um`,
+   `path_s_local_px`, `path_se_px`, `path_dist_px`, `path_ds_px`), the spline
+   (`splines.h5`, `splines.png`), and a kymograph of every segment
+   (`kymographs/segment_<id>.tif`, time × distance, the brightest pixel across a
+   5 px band; a `.png` of each with the tracks drawn over it; `kymographs.csv`).
+   The Diffusion widget's first tab, **Kymograph**, shows them for the loaded
+   tracks and can re-save them with another band.
+
+Everything downstream is then 1D. The diffusionkit table built from a 1D
+bundle has the arc length as its one informative axis: the second is made
+uninformative (a constant with a 1 m localization SD, whose likelihood terms
+are constant in D, α and K to ~1e-9 nats), so the D posteriors, the α · D
+fits and their populations are exact 1D likelihoods. The localization floors
+are the path axis's (σ²/τ), the MSD fits are given the path coordinate on both
+axes so D, α and K come out as 1D numbers (the plots show the MSD along the
+path, 2 D τ; the MSD tab can also show it across the path), and the Potts model's neighbours are neighbours along the path
+(the tracks' mean arc length; segments are laid end to end), so two branches
+that pass close in the image are not neighbours. The saved class map is drawn
+along the spline. Pooling refuses to mix 1D and 2D bundles.
+
+**Batch.** A template analyzed in 1D runs every movie in 1D: each movie needs
+its mask painted over its dendrite (paint the folder first, as for regions)
+and a path image -- the one chosen for it, or a `*red*` file named after it.
+Its spline is traced afresh with the template's settings, and the movie is
+detected, tracked, projected and saved as above, kymographs included. Movies
+without a mask or a path image are greyed out in the dialog with the reason.
+`gemscape2 detect-track` with a 1D template does the same headless.
+
 ## Detect, then filter, then finalize
 
 Every QC threshold in the interactive UI is set by dragging two handles across the
@@ -401,6 +551,15 @@ run them again anyway. A movie with results that are not up to date (other
 settings, or another mask) is marked so and left for you to tick, since detect +
 track replaces what it has.
 
+The template's own movie is listed too. Its settings are read once, before
+the batch writes anything, so re-running it reproduces it. **Redo all**
+rebuilds a whole region from scratch, for example after **Check…** finds
+damaged or out-of-date bundles. It ticks both steps and every movie that can
+be run, including the template, and unticks *Skip movies that are up to
+date*. Every movie in the region is then detected, tracked and analyzed again
+with the template's settings, and its results are replaced. If the bundle on
+screen was among them, it is reloaded when the batch ends.
+
 If the template was analyzed with "restrict to regions" on, a movie is run
 within the template's region alone, if it has one of that name painted, and the
 results go to `results/<region name>/<movie>/` -- "cell body" results in a
@@ -415,6 +574,7 @@ Headless batch run (see `pyproject.toml`'s `[project.scripts]` entry `gemscape2`
 gemscape2 detect-track config.toml   # detect + track every input
 gemscape2 diffusion config.toml      # then the diffusion analysis of each bundle
 gemscape2 pool config.toml           # then pool replicates by sample
+gemscape2 check results/             # any time: list broken or out-of-date bundles
 ```
 
 Both read the same config. Relative paths in it are read from the config's
@@ -540,9 +700,27 @@ Replicates of one sample are pooled from what `diffusion` saved: each
 bundle's likelihoods and the filters it was saved with are read back, so
 nothing is refitted and only tracks that passed those filters are pooled.
 Give the replicates a shared `sample` (default: the bundle's own name), and
-optionally a `[pool]` table:
+optionally a `[pool]` table.
+
+A *replicate* is what a sample's movies are independent copies of. By
+default each bundle is one; bundles given the same `replicate` are merged
+into one before anything is fitted -- two movies of one field (the two focal
+planes of a worm's dendrites, say) then count as one worm, not two. A bundle
+saved within a region is `result_id = "<region>/<movie>"`:
 
 ```toml
+[[inputs]]
+path = "data/20260320_WT_worm2_posteriorproximal_pden_.nd2"
+result_id = "posterior proximal primary dendrite/20260320_WT_worm2_posteriorproximal_pden_"
+sample = "posterior proximal primary dendrite"
+replicate = "20260320_WT_worm2_posteriorproximal"
+
+[[inputs]]
+path = "data/20260320_WT_worm2_posteriorproximal_tden_.nd2"
+result_id = "posterior proximal primary dendrite/20260320_WT_worm2_posteriorproximal_tden_"
+sample = "posterior proximal primary dendrite"
+replicate = "20260320_WT_worm2_posteriorproximal"
+
 [[inputs]]
 path = "data/wt_1.tif"
 sample = "wt"
@@ -581,26 +759,27 @@ It writes, to the output folder:
 
 ```
 pooled_distributions_D.csv   the D population per sample (by = "sample") and, where a
-                             sample has replicates, per bundle (by = "experiment") on the
+                             sample has several, per replicate (by = "replicate") on the
                              D grid: n_tracks, D_um2_s, lognormal and deconvolved, each
                              with its band (_low, _high)
-pooled_populations_D.csv     one row per sample (and per bundle): the log-normal's median
+pooled_populations_D.csv     one row per sample (and per replicate): the log-normal's median
                              D, spread σ and mean D with intervals, lognormal_problem,
                              and the shared D
 pooled_lognormal_draws_D.csv posterior draws of the log-normal's (mu_ln_D, sigma_ln_D)
-                             per sample and per bundle: the input to comparing samples
+                             per sample and per replicate: the input to comparing samples
                              outside the GUI
 pooled_ensemble_msd.csv      the ensemble-averaged MSD per sample and lag (pair-weighted)
 pooled_ensemble_msd_fits.csv linear/Brownian D (and the localization SD when the offset
                              is fitted) and the log-log power law of the averaged curve,
                              with bootstrap intervals
-pooled_summary.json          which bundles make up each sample, the grid, packages
+pooled_summary.json          which bundles make up each sample and each replicate, the
+                             grid, packages
 ```
 
 A sample's population weighs every track equally, whichever movie it came
 from, and its interval knows nothing of how much movies differ: where they
-do (the movie rows disagree), a sample's interval is too narrow for comparing
-samples, which is why that comparison treats the movie as the replicate. The
+do (the replicate rows disagree), a sample's interval is too narrow for comparing
+samples, which is why that comparison treats the replicate as the unit. The
 ensemble MSD treats the exposure as 0,
 like the widget's MSD comparison (the MSD estimators have no blur model), and
 its intervals resample tracks: they do not cover shared drift or
@@ -608,15 +787,53 @@ miscalibrated localization errors. The bundles must share one D grid, and a
 bundle with no current saved analysis stops the pooling rather than being
 skipped: a missing replicate would bias it.
 
+The experiment list's **Pool…** does the same from napari, one region at a
+time, like **Batch from this movie…**. Its **Region** menu lists the regions
+the folder's movies were analyzed within (e.g. "anterior proximal primary
+dendrite", so each position and dendrite order is a sample), with how many of
+their movies have a saved analysis, plus the movies' own whole-field results;
+it opens on the region on screen. Picking one lays its movies out as a tree of
+*replicates*, each guessed from the movie's name: everything up to `worm<N>`
+and the location after it, so the `_pden_` and `_tden_` movies of one field
+sit under one replicate. Tick or untick a replicate or a single movie;
+double-click a movie's replicate to fix a guess (a typo in a file name keeps
+two planes apart) and the tree regroups. Movies that can't be pooled yet are
+listed apart, greyed out, with why: no saved analysis, one fitted on tracks
+that have changed since (re-tracked or re-linked), or a bundle whose movie is
+no longer in the folder (renamed since), which is never pooled. For those, open the movie's
+region, **Run** the Diffusion widget's analysis and **Save analysis**, or
+re-run the whole region with Batch's **Redo all**. **Pool** writes the files above and `pool.toml`, the
+config `gemscape2 pool` re-runs it from, to `results/pooled/<region>/`, and
+lists the region's median D and each replicate's.
+
 Interactive: open napari and use the "Experiment list" dock widget to browse a
 folder of raw images and work one image through **Detect** (PSF width and
 detection knobs, then filters on what it found, where `fit_sigma` settles the
 width) and **Track**
 (link, optionally with flux as a second link cue, then filters on the
-tracks), pressing *Save results* when the result is worth keeping. The "Diffusion analysis" widget then reads the tracks layer for
+tracks), pressing *Save results* when the result is worth keeping. Opening a
+movie with saved results puts back the settings they were made with: sigma,
+detector, camera offset and gain, P(real), widths, frame range, min points,
+search radius, switch cost, excluded flags and both filter stacks. Anything
+that was read off the movie at the run (an estimated gain, or a search
+radius) goes back to "auto". A bundle saved before a setting was recorded
+leaves that setting as it was. The "Diffusion analysis" widget then reads the tracks layer for
 diffusionkit's grid likelihoods. Above its tabs sit the two run inputs every
 run shares: the camera **exposure** (pre-filled from the layer; the runs
 stay off until it has a value) and **min points**, the shortest track fitted.
+
+At its top, **Region** says which region is being analyzed, with the number
+of tracks and the bundle its analysis saves to
+(`results/<region>/<movie>/`). Two dendrite orders painted on one movie (say
+"primary" and "tertiary", two regions on one regions layer) are linked
+separately and saved as one bundle each, each with its own analysis; the
+Region menu lists the movie's other saved regions and opens one (as the
+experiment list's *Results shown* does), asking first if the analysis on
+screen is not saved. Before the session is saved its tracks hold both
+regions: pick one to analyze it alone -- every fit, plot and table row is
+then of its tracks, whatever "restrict to filtered" says -- or *all regions,
+compared*, one row per region in each figure. Save results in the experiment
+list to give each region its bundle before saving an analysis.
 
 The **D** tab is the standard quantification (*Run likelihoods*): for each
 track, the Brownian likelihood over D (the exposure's blur modelled), which
@@ -807,6 +1024,18 @@ since a log-log slope needs about a decade of τ to mean much.
   says how many reach its last lag; the Map tab colors tracks by length). A mix
   of slow and fast tracks averages to one curve, which the deconvolved
   distribution would show as two.
+- **Along / across** (1D runs only) overlays the MSD projected along the path
+  (each displacement's change in arc length, the MSD every 1D fit uses) and
+  across it (its change in the signed offset off the spline), for the filtered
+  tracks' ensemble per region class or for the selected track, each with its D
+  and α fits. A particle diffusing along a dendrite but held to its width has
+  an along MSD that keeps rising and an across MSD that levels off (α across
+  near 0); the plot gives that level and the width it implies if the particle
+  is spread evenly across (level = width²/6). An across MSD that rises like the
+  along one means the tracks are not following the spline. A bundle saved
+  before this offset was kept gets it when it is reopened with its path (its
+  tracks are projected again; nothing else changes, so it does not read as
+  unsaved).
 
 Opening a bundle with a saved analysis — saved from the widget, a batch, or
 `gemscape2 diffusion` — restores it: plots, per-track columns, filters and

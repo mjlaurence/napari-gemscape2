@@ -462,7 +462,7 @@ class FbmTab(QWidget):
         if self._analysis is None or self._analysis.likelihoods is None:
             return
         ids = self.host.combined_filtered_track_ids()
-        groups = self.host.group_track_ids(ids) or {"all": ids}
+        groups = self.host.plot_groups(ids)
         worker = _population_worker(self._analysis, groups, self.host.stage_callback)
         self.host.start_worker(worker, self._on_population, self._on_error, [self._population_button],
                                "α population")
@@ -484,7 +484,7 @@ class FbmTab(QWidget):
         if self._analysis is None:
             return
         ids = self.host.combined_filtered_track_ids()
-        groups = self.host.group_track_ids(ids) or {"all": ids}
+        groups = self.host.plot_groups(ids)
         panels = scatter_panels(self._analysis, groups)
         if not panels:
             self._status.setText("no fitted tracks pass the current filters")

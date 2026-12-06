@@ -28,10 +28,15 @@ regions are listed, greyed out, with what they lack.
 
 The template is usually such a bundle itself: a movie run on its own
 within a region is saved to that region's folder (see
-`widgets/experiment_list.py`). It is never run by its own batch -- that
-would overwrite the settings being reused -- so its movie is listed only
-for a region whose bundle is not the template (a template holding
-several regions, saved before each region had its own folder).
+`widgets/experiment_list.py`). It is listed with the rest and can be run
+over too: its settings are read once, before the batch writes anything, so
+re-running it reproduces it with the same settings.
+
+**Redo all** is the way to rebuild a region from scratch -- after a bundle
+was damaged, or tracks re-saved under an analysis (`bundle_check`): it ticks
+both steps and every movie that can be run, the template too, and unticks
+"Skip movies that are up to date", so every movie is detected, tracked and
+analyzed again with the template's settings.
 
 Movies with no results, and those whose mask changed since their results
 were saved (`results.mask_is_stale`), are ticked to start with. A movie
@@ -64,6 +69,7 @@ from qtpy.QtWidgets import (
     QVBoxLayout,
 )
 
+from napari_gemscape2.path1d import SPLINES_FILENAME, movie_path_image
 from napari_gemscape2.batch import (
     detect_track_is_current,
     mask_changed,
@@ -78,6 +84,7 @@ from napari_gemscape2.pipeline import (
     detect_track_params_from_manifest,
 )
 from napari_gemscape2.results import (
+    TRACKS_FILENAME,
     has_mask,
     has_result,
     mask_class_names,
@@ -132,6 +139,11 @@ class _Output:
     stale: bool = False
     # The movie has no region of the job's name painted.
     unpainted: bool = False
+    # A run along a path (a 1D template), and the movie has no path image (nor
+    # a saved spline) to trace it on, or no mask to trace it within.
+    no_path: str = ""
+    # The bundle has tracks saved (a "Save detections" removes them).
+    has_tracks: bool = False
     # The bundle is already what each step would write.
     detect_current: bool = False
     analysis_current: bool = False
@@ -140,9 +152,13 @@ class _Output:
         """Why this can't be run with the ticked steps, or ""."""
         if detect and self.unpainted:
             return "not painted"
+        if detect and self.no_path:
+            return self.no_path
         if not detect and not self.has_bundle:
             # Diffusion alone needs tracks already on disk.
             return "no results yet"
+        if not detect and not self.has_tracks:
+            return "no tracks saved"
         return ""
 
     def current(self, detect: bool, diffusion: bool) -> bool:
@@ -237,6 +253,8 @@ class BatchDialog(QDialog):
         saved = load_diffusion_summary(template)
         self._diffusion_settings = settings_from_summary(saved) if saved is not None else None
         can_detect = self._detect_params.get("sigma") is not None
+        # A template analyzed along a path (1D): every movie is traced on its own path image.
+        self._path_1d = self._detect_params.get("path_1d")
         self._region_classes = template_region_classes(template)
         # Raises for two region names that would share a results folder.
         folders = region_folders(self._region_classes or [])
@@ -254,6 +272,13 @@ class BatchDialog(QDialog):
                 f"{html.escape(folders[self._region_classes[0]])}/…)."
                 if self._region_classes
                 else "Each movie uses its own painted mask, if it has one, and the whole field otherwise."
+            )
+            + (
+                " <b>Along a path (1D):</b> each movie's spline is traced on its own path image (the one "
+                "chosen for it, else a *red* file named after it) within its painted mask, with this "
+                "template's settings, and its tracks are projected onto it; kymographs are saved with each."
+                if self._path_1d
+                else ""
             )
         )
         note.setWordWrap(True)
@@ -291,17 +316,21 @@ class BatchDialog(QDialog):
                 ]
             else:
                 jobs = [BatchJob(image_path, result_dir)]
-            # The template is what the batch reads; it is not run over.
-            jobs = [job for job in jobs if job.result_dir != template]
-            if not jobs:
-                continue
             movie = _Movie(
                 image_path, skipped, masked=has_mask(result_dir), is_template=result_dir.name == template.name
             )
             painted = set(mask_class_names(result_dir))
             for job in jobs:
-                output = _Output(job, has_bundle=has_result(job.result_dir))
+                output = _Output(job, has_bundle=has_result(job.result_dir),
+                                 has_tracks=(job.result_dir / TRACKS_FILENAME).exists())
                 output.unpainted = job.region is not None and job.region not in painted
+                if self._path_1d:
+                    if not has_mask(result_dir):
+                        output.no_path = "no mask painted on its path"
+                    elif movie_path_image(result_dir, image_path) is None and not (
+                        result_dir / SPLINES_FILENAME
+                    ).exists():
+                        output.no_path = "no path image"
                 if output.has_bundle:
                     if job.region is None:
                         output.stale = mask_is_stale(job.result_dir)
@@ -311,13 +340,21 @@ class BatchDialog(QDialog):
                         except ValueError:
                             # Named in the mask's table, but with no pixels left.
                             output.unpainted = True
-                    output.detect_current = detect_params is not None and detect_track_is_current(
-                        job.result_dir, detect_params, job.region_classes, job.mask_dir
-                    )
-                    output.analysis_current = has_diffusion and analysis_is_current(
-                        job.result_dir,
-                        DiffusionSettings(**{**self._diffusion_settings, "region_classes": job.region_classes}),
-                    )
+                    # A bundle that can't be read back (`bundle_check`) is not up to date: running it
+                    # again is what fixes it.
+                    try:
+                        output.detect_current = detect_params is not None and detect_track_is_current(
+                            job.result_dir, detect_params, job.region_classes, job.mask_dir
+                        )
+                    except Exception:
+                        output.detect_current = False
+                    try:
+                        output.analysis_current = has_diffusion and analysis_is_current(
+                            job.result_dir,
+                            DiffusionSettings(**{**self._diffusion_settings, "region_classes": job.region_classes}),
+                        )
+                    except Exception:
+                        output.analysis_current = False
                 movie.outputs.append(output)
             item = QListWidgetItem()
             item.setData(Qt.ItemDataRole.UserRole, movie)
@@ -332,9 +369,19 @@ class BatchDialog(QDialog):
         all_button.clicked.connect(lambda: self._check_all(True))
         none_button = QPushButton("None")
         none_button.clicked.connect(lambda: self._check_all(False))
+        self.redo_button = QPushButton("Redo all")
+        self.redo_button.setToolTip(
+            "Detect, track and analyze every movie listed again -- this one too -- with this\n"
+            "movie's settings, up to date or not: ticks both steps and every movie that can be\n"
+            "run, and unticks \"Skip movies that are up to date\". Replaces their results.\n"
+            "The way to rebuild a region after Check… finds damaged or out-of-date bundles."
+        )
+        self.redo_button.setEnabled(can_detect)
+        self.redo_button.clicked.connect(self.redo_all)
         select_row = QHBoxLayout()
         select_row.addWidget(QLabel("Movies:"))
         select_row.addStretch(1)
+        select_row.addWidget(self.redo_button)
         select_row.addWidget(all_button)
         select_row.addWidget(none_button)
 
@@ -398,6 +445,14 @@ class BatchDialog(QDialog):
 
     def _items(self) -> list[QListWidgetItem]:
         return [self.file_list.item(i) for i in range(self.file_list.count())]
+
+    def redo_all(self) -> None:
+        """Every step, every runnable movie, up to date or not (see the module docstring)."""
+        for box in (self.detect_check, self.diffusion_check):
+            box.setChecked(box.isEnabled())
+        self.skip_check.setChecked(False)
+        self._refresh()
+        self._check_all(True)
 
     def _check_all(self, checked: bool) -> None:
         state = Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked

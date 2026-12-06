@@ -264,6 +264,9 @@ class DetectTrackParams:
     # keeps every detection so the rejected population stays auditable.
     point_filters: FilterSpec = field(default_factory=dict)
     track_filters: FilterSpec = field(default_factory=dict)
+    # Diffusion along a path (`napari_gemscape2.path1d`): the `PathSettings`
+    # record the path is traced and the tracks projected with. None: 2D.
+    path_1d: Optional[dict] = None
 
 
 @dataclass
@@ -331,6 +334,12 @@ class PipelineSession:
     min_track_length_used: Optional[int] = None
     point_filters_used: Optional[FilterSpec] = None
     track_filters_used: Optional[FilterSpec] = None
+    # A 1D run (`napari_gemscape2.path1d`): the path network the tracks were
+    # projected onto (`tracks_df` then carries `path1d.PATH_COLUMNS`), and its
+    # record for the manifest (`PathNetwork.record`). Set by the caller after
+    # linking, like `labels`/`regions`.
+    path_network: Optional[object] = None
+    path_record: Optional[dict] = None
 
 
 def load_session(
@@ -627,7 +636,7 @@ def estimate_D_um2_s(linked_df: pl.DataFrame, dt_s: float, pixel_size_um: float,
 # track filter can name. Kept as a constant because the Track tab's filter
 # panel has to offer them before any track has been linked -- before
 # there's a table to read column names off.
-TRACK_METRIC_COLUMNS = ("track_length", "duration_s", "mean_step_um", "min_link_p")
+TRACK_METRIC_COLUMNS = ("track_length", "duration_s", "mean_step_um", "min_link_p", "mean_path_dist_px")
 
 
 def track_metrics_df(tracks_df: pl.DataFrame, pixel_size_um: float, dt_s: float) -> pl.DataFrame:
@@ -675,6 +684,10 @@ def track_metrics_df(tracks_df: pl.DataFrame, pixel_size_um: float, dt_s: float)
     ]
     if "link_p" in df.columns:
         exprs.append(pl.col("link_p").fill_nan(None).min().fill_null(1.0).alias("min_link_p"))
+    if "path_dist_px" in df.columns:
+        # A 1D run's tracks, projected onto the path: how far off it each
+        # sits on average (px) -- a track off the dendrite is cut on this.
+        exprs.append(pl.col("path_dist_px").mean().alias("mean_path_dist_px"))
     agg = df.group_by("track_id").agg(exprs)
     return agg.with_columns((pl.col("_span_frames") * dt_s).alias("duration_s")).drop("_span_frames")
 
@@ -1101,6 +1114,9 @@ def session_manifest_extra(session: PipelineSession) -> dict:
         # its own when the table is labeled with more than one) -- None for
         # a single-field run.
         "track_summary_by_class": ts.get("by_class"),
+        # A 1D run: the path its tracks were projected onto and how it was
+        # traced (`path1d.PathNetwork.record`); None in 2D.
+        "path_1d": session.path_record,
     }
     # A session rebuilt from a saved bundle never recomputed what earlier
     # stages recorded (a detect setting, say): keep the bundle's own
@@ -1120,7 +1136,7 @@ _TRACK_KEYS = frozenset({
     "min_track_length", "exclude_flags", "n_points_dropped_invalid",
     "n_points_dropped_flagged", "point_filters", "track_filters", "n_points_dropped_by_filter", "n_tracks_linked",
     "density_um2", "crowding_ratio", "resolvability_verdict", "resolvability_message",
-    "track_summary_by_class",
+    "track_summary_by_class", "path_1d",
 })
 
 
@@ -1241,6 +1257,8 @@ def detect_track_params_from_manifest(manifest: dict) -> dict:
         "detect_kwargs": _detect_kwargs_from_record(params.get("detect_kwargs")),
         "point_filters": _filters_from_record(params.get("point_filters")),
         "track_filters": _filters_from_record(params.get("track_filters")),
+        # A template analyzed along a path runs every movie along its own.
+        "path_1d": (params.get("path_1d") or {}).get("settings"),
     }
     return {key: value for key, value in record.items() if value is not None}
 
@@ -1347,6 +1365,28 @@ def run_detect_track(
     Returns (points_df, tracks_df, manifest_extra) -- `manifest_extra` is
     meant to be passed as `results.build_manifest`'s `params`.
     """
+    session = run_detect_track_session(
+        image_path, params, pixel_size_um, dt_s, channel, z_index, progress_callback, cancel_event,
+        exposure_s, labels, regions,
+    )
+    return session.points_df, session.tracks_df, session_manifest_extra(session)
+
+
+def run_detect_track_session(
+    image_path: str | Path,
+    params: DetectTrackParams,
+    pixel_size_um: Optional[float] = None,
+    dt_s: Optional[float] = None,
+    channel: int = 0,
+    z_index: int = 0,
+    progress_callback: Optional[ProgressCallback] = None,
+    cancel_event: Optional[threading.Event] = None,
+    exposure_s: Optional[float] = None,
+    labels: Optional[np.ndarray] = None,
+    regions: Optional[Regions] = None,
+) -> PipelineSession:
+    """`run_detect_track`, returning the whole session: the movie itself is
+    needed after linking by a 1D run (its kymographs)."""
     session = load_session(
         image_path,
         pixel_size_um=pixel_size_um,
@@ -1406,5 +1446,4 @@ def run_detect_track(
         progress_callback=track_progress,
         cancel_event=cancel_event,
     )
-
-    return session.points_df, session.tracks_df, session_manifest_extra(session)
+    return session

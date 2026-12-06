@@ -90,6 +90,21 @@ shows one region's bundle; "Results shown" (`bundle_picker`) picks
 which, and that bundle is what the diffusion widget saves to and what
 "Batch from this movie…" takes as its template.
 
+"restrict to 1D" (the regions panel's second switch) analyzes diffusion
+along a path (`napari_gemscape2.path1d`). It asks for the path image --
+a second file, picked in the movie's folder, its `*red*` namesake
+pre-selected -- shown as a red layer under the regions; the dendrite is
+painted over on the regions layer as any region is. The path image is
+thresholded once, in the background (`_start_path`), and the spline is
+traced within the painted regions when "Fit" is pressed, before Detect,
+and when a movie with a mask is opened (`_refit_path`) -- not while
+painting: an edit only dims it as out of date (`_mark_path_stale`). It is
+saved as `splines.h5` beside the mask and drawn as a "splines" layer. Detection is restricted to the regions; after
+linking, every track is projected onto the spline (`path1d.project_tracks`,
+in the track worker), so the Tracks layer carries the path columns and
+the diffusion widget's analysis is 1D. Saving writes the raw 2D tracks,
+the 1D projection, the spline and the kymographs into each bundle.
+
 Runs write **nothing** until "Save results" is pressed
 (`_save_result`). The filter histograms on both tabs are the reason:
 the cuts they set are chosen by looking at a finished stage's output, so
@@ -149,17 +164,18 @@ from qtpy.QtWidgets import (
     QWidget,
 )
 
-from napari_gemscape2 import units
+from napari_gemscape2 import path1d, units
 from napari_gemscape2.batch import (
     RegionResult,
     region_folders,
     region_params,
     region_results,
     split_by_region,
-    template_region_classes,
+    clear_bundle_path_outputs,
     write_batch_config,
 )
 from napari_gemscape2.results import (
+    DIFFUSION_SUMMARY_FILENAME,
     build_manifest,
     result_dir_for,
     has_mask,
@@ -203,6 +219,7 @@ from napari_gemscape2.viewer import (
     load_image_display,
     load_result_display,
     set_points_layer_data,
+    set_region_bundle_provider,
     set_tracks_layer_data,
     show_image,
     show_result,
@@ -224,6 +241,22 @@ def _package_provenance() -> dict:
     import napari_gemscape2
 
     return package_provenance(spotsolve, napari_gemscape2)
+
+
+def _stale_analyses(written: list) -> str:
+    """What to add to a save's status line when it left a saved diffusion analysis behind that no longer
+    matches the bundle's tracks (`pooling.analysis_problem`), or "": a save of new tracks, or of the
+    detections alone (which removes the tracks), doesn't touch the analysis made from the old ones."""
+    from napari_gemscape2.pooling import analysis_problem
+
+    stale = [result_dir for _region, result_dir, *_counts in written
+             if (result_dir / DIFFUSION_SUMMARY_FILENAME).exists() and analysis_problem(result_dir)]
+    if not stale:
+        return ""
+    if len(written) == 1:
+        return " — its saved diffusion analysis no longer matches: Run and Save analysis again"
+    names = ", ".join(repr(d.parent.name) for d in stale)
+    return f" — the saved diffusion analysis of {names} no longer matches: Run and Save analysis again"
 
 
 def _dropped_folder(event) -> Optional[Path]:
@@ -533,11 +566,17 @@ class _ExperimentListView(QListWidget):
         self.folder_path = Path(folder_path)
         self.results_root = self.folder_path / "results"
 
-        for file_path in natsorted(self.folder_path.iterdir()):
-            if file_path.name.startswith("."):
-                continue
-            if file_path.suffix.lower() not in SUPPORTED_FORMATS:
-                continue
+        files = [
+            p for p in natsorted(self.folder_path.iterdir())
+            if not p.name.startswith(".") and p.suffix.lower() in SUPPORTED_FORMATS
+        ]
+        # Path images ("restrict to 1D") sit beside their movies: a `*red*`
+        # file that is another file's namesake is listed skipped (U unmarks it).
+        path_images = {
+            match for p in files if "red" not in p.stem.lower()
+            for match in [path1d.find_matching_path_image(p, files)] if match is not None
+        }
+        for file_path in files:
 
             result_dir = result_dir_for(self.results_root, file_path)
             entry = ExperimentEntry(image_path=file_path, result_dir=result_dir)
@@ -547,6 +586,8 @@ class _ExperimentListView(QListWidget):
             if has_result(result_dir):
                 n_tracks = load_manifest(result_dir)["params"]["n_tracks"]
                 item.set_status(Status.COMPLETE, n_tracks=n_tracks)
+            elif file_path in path_images and not entry.has_regions:
+                item.set_status(Status.SKIP)
 
             self.addItem(item)
 
@@ -561,9 +602,14 @@ class _ProgressEmitter(QObject):
 class ExperimentListWidget(QWidget):
     """Dock widget: folder-scan list + params tabs + progress bar."""
 
+    # The current row's saved bundles (`region_bundles`) changed, or which one is on screen.
+    region_bundles_changed = Signal()
+
     def __init__(self, napari_viewer) -> None:
         super().__init__()
         self.viewer = napari_viewer
+        # The diffusion widget lists this movie's region bundles and switches between them through this.
+        set_region_bundle_provider(napari_viewer, self)
         # The one Detect/Track worker, while it runs against
         # `self._session_item`. Also what guards `_on_selection_changed`,
         # so clicking a different row mid-run can't rug the viewer layers
@@ -654,9 +700,28 @@ class ExperimentListWidget(QWidget):
             "saved diffusion analysis) over other movies in this folder."
         )
         self.batch_button.clicked.connect(self._open_batch_dialog)
+        self.pool_button = QPushButton("Pool…")
+        self.pool_button.setToolTip(
+            "Pool one region's saved diffusion analyses across this folder's movies into\n"
+            "one population, the movies of one worm's field -- its two focal planes --\n"
+            "merged into one replicate. Writes pooled tables and the gemscape2 pool\n"
+            "config that re-runs it to results/pooled/<region>/."
+        )
+        self.pool_button.clicked.connect(self._open_pool_dialog)
+        self._pool_dialog = None
+        self.check_button = QPushButton("Check…")
+        self.check_button.setToolTip(
+            "Read back one region's results bundles (or all of them) and list the broken ones (a\n"
+            "file that can't be read or is missing) and the out-of-date ones (an analysis fitted\n"
+            "on tracks re-saved since), before pooling or a batch trips on them. Changes nothing."
+        )
+        self.check_button.clicked.connect(self._open_check_dialog)
+        self._check_dialog = None
         button_row = QHBoxLayout()
         button_row.addWidget(self.open_button)
         button_row.addWidget(self.batch_button)
+        button_row.addWidget(self.pool_button)
+        button_row.addWidget(self.check_button)
         # Which of the row's saved bundles is on screen: a movie analyzed
         # within regions has one per region, each in that region's results
         # folder. Shown only for such a row.
@@ -693,6 +758,21 @@ class ExperimentListWidget(QWidget):
         regions_panel.newLayerRequested.connect(self._on_new_regions_layer_requested)
         regions_panel.layerChosen.connect(self._on_region_layer_chosen)
         regions_panel.regionsEdited.connect(self._mask_save.start)
+        # Diffusion along a path ("restrict to 1D"): the path image, its
+        # threshold (computed once per image, in a worker), and the spline
+        # traced on it within the painted regions.
+        self._path_image: Optional[Path] = None
+        self._path_enhancement: Optional[path1d.PathEnhancement] = None
+        self._path_network: Optional[path1d.PathNetwork] = None
+        self._path_worker = None
+        self._path_generation = 0
+        self._path_layer = None
+        self._splines_layer = None
+        self._path_settings_change = _debounce_timer(self, self._on_path_settings_changed, msec=500)
+        regions_panel.oneDToggled.connect(self._on_1d_toggled)
+        regions_panel.pathImageRequested.connect(self._choose_path_image)
+        regions_panel.pathSettingsChanged.connect(self._path_settings_change.start)
+        regions_panel.refitRequested.connect(lambda: self._refit_path(self.list_view.currentItem()))
         # Keep the regions picker showing the viewer's Labels layers.
         # Adding/removing/reordering layers is caught on the layer list
         # itself; a *rename* is an event on the layer, so
@@ -702,6 +782,7 @@ class ExperimentListWidget(QWidget):
         self.viewer.layers.events.inserted.connect(self._on_region_layers_changed)
         self.viewer.layers.events.removed.connect(self._on_region_layers_changed)
         self.viewer.layers.events.reordered.connect(self._on_region_layers_changed)
+        self.viewer.layers.selection.events.active.connect(self._on_active_layer_changed)
         self._on_region_layers_changed()
         self.params_panel.pointFiltersChanged.connect(self._on_point_filters_changed)
         self.params_panel.trackFiltersChanged.connect(self._on_track_filters_changed)
@@ -782,6 +863,61 @@ class ExperimentListWidget(QWidget):
         layout.addWidget(splitter)
         self.setLayout(layout)
 
+    # -- Pool the folder's saved analyses --
+
+    def _open_pool_dialog(self) -> None:
+        from napari_gemscape2.bundle_check import orphans as bundle_orphans
+        from napari_gemscape2.widgets.pool_dialog import PoolDialog, pool_rows
+
+        items = list(self.list_view.items())
+        if not items:
+            QMessageBox.information(self, "Pool analyses", "Open a folder of movies first.")
+            return
+        results_root = items[0].entry.result_dir.parent
+        movies = [(i.entry.image_path, i.entry.result_dir, i.entry.bundles()) for i in items]
+        # Bundles of movies no longer in the folder (renamed since): shown apart, never pooled.
+        known = {i.entry.result_dir.name for i in items}
+        orphans = [b for b in bundle_orphans(results_root) if b.name not in known] if results_root.is_dir() else []
+        rows = pool_rows(movies, results_root, orphans)
+        if not any(row.analyzed for row in rows):
+            QMessageBox.information(
+                self, "Pool analyses",
+                "No bundle in this folder has a saved analysis yet: \"Save analysis\" in the Diffusion widget "
+                "writes one.",
+            )
+            return
+        # Open on the region on screen, if it is one.
+        current = self.list_view.currentItem()
+        region = next((name for name, folder in (current.entry.bundles() if current is not None else [])
+                       if folder == self._shown_bundle and folder.parent != results_root), None)
+        if self._pool_dialog is not None:
+            self._pool_dialog.close()
+        self._pool_dialog = PoolDialog(rows, results_root, region=region, parent=self)
+        self._pool_dialog.show()
+
+    # -- Check the folder's results bundles --
+
+    def _open_check_dialog(self) -> None:
+        from napari_gemscape2.widgets.check_dialog import CheckDialog
+
+        items = list(self.list_view.items())
+        if not items:
+            QMessageBox.information(self, "Check results", "Open a folder of movies first.")
+            return
+        results_root = items[0].entry.result_dir.parent
+        if not results_root.is_dir():
+            QMessageBox.information(self, "Check results", "Nothing has been saved in this folder yet.")
+            return
+        # Open on the region on screen, if it is one (its results folder's name).
+        shown = self._shown_bundle
+        region = None
+        if shown is not None and shown.parent != results_root and shown.parent.parent == results_root:
+            region = shown.parent.name
+        if self._check_dialog is not None:
+            self._check_dialog.close()
+        self._check_dialog = CheckDialog(results_root, region=region, parent=self)
+        self._check_dialog.show()
+
     # -- Batch from the current row's saved bundle --
 
     def _open_batch_dialog(self) -> None:
@@ -801,15 +937,11 @@ class ExperimentListWidget(QWidget):
         # The rows left earlier saved theirs on the way out; this one may
         # still have an edit waiting on `_mask_save`.
         self._autosave_regions(item)
-        # A template analyzed within regions has its own movie listed with
-        # the others: a region of the template that this bundle is not the
-        # movie's results for still needs running (the dialog leaves the
-        # template bundle itself out, see `widgets/batch_dialog.py`).
-        with_template = bool(template_region_classes(template))
+        # The template's own movie is listed with the others: "Redo all" re-runs it too (its settings are
+        # read before anything is written, see `widgets/batch_dialog.py`).
         entries = [
             (other.entry.image_path, other.entry.result_dir, other.entry.status is Status.SKIP)
             for other in self.list_view.items()
-            if other is not item or with_template
         ]
         try:
             dialog = BatchDialog(template, self.list_view.results_root, entries, parent=self)
@@ -934,6 +1066,10 @@ class ExperimentListWidget(QWidget):
         box.setText(headline)
         box.setDetailedText("\n".join(self._batch_log))
         box.exec()
+        # The bundle on screen was one of those rewritten: show what is on disk now.
+        current, shown = self.list_view.currentItem(), self._shown_bundle
+        if current is not None and shown is not None and any(job.result_dir == shown for job in plan.jobs):
+            self._show_bundle(current, shown, "reloaded — the batch rewrote this bundle")
 
     def _on_batch_error(self, exc: Exception) -> None:
         self._end_batch()
@@ -1019,6 +1155,8 @@ class ExperimentListWidget(QWidget):
         # A new movie starts at the beginning. `_adopt_bundle_session`
         # leafs on from here when the row already has a saved bundle.
         self.params_panel.show_tab("Detect", "Detect")
+        # Its path, if it has one, comes back with the load (`_restore_path`).
+        self._clear_path_state()
 
     # -- Which of the row's bundles is on screen --
 
@@ -1050,6 +1188,33 @@ class ExperimentListWidget(QWidget):
         picker.blockSignals(False)
         in_region_folder = item is not None and any(r.analyzed for r in item.entry.region_results)
         self.bundle_row.setVisible(in_region_folder)
+        self.region_bundles_changed.emit()
+
+    # -- the region bundles, for the diffusion widget (`viewer.set_region_bundle_provider`) --
+
+    def region_bundles(self) -> list[tuple[str, Path]]:
+        """The current row's saved bundles, `(name, folder)`: one per region analyzed, plus the row's own."""
+        item = self.list_view.currentItem()
+        return item.entry.bundles() if item is not None else []
+
+    def show_region_bundle(self, folder) -> bool:
+        """Put `folder`, one of `region_bundles`, on screen as "Results shown" would (asking first if the
+        session has unsaved results). False when it is not one of them, a run is going, or the user
+        stayed."""
+        item = self.list_view.currentItem()
+        folder = Path(folder)
+        if item is None or folder not in [f for _name, f in item.entry.bundles()]:
+            return False
+        if folder == self._shown_bundle and folder == self._session_bundle_dir():
+            return True  # already on screen
+        if self._worker is not None:
+            self.progress_label.setText("a run is in progress -- wait for it to finish")
+            return False
+        if not self._confirm_leave_session():
+            return False
+        self._show_bundle(item, folder)
+        self._sync_bundle_picker()
+        return True
 
     def _on_bundle_picked(self, index: int) -> None:
         item = self.list_view.currentItem()
@@ -1152,7 +1317,9 @@ class ExperimentListWidget(QWidget):
         and batched afterwards (`batch.detect_track_bundle` reads them).
         Runs a second after each edit (`_mask_save`), on leaving the row and
         on opening the batch. Results already saved keep the mask they were
-        made with; if this one differs, the row is marked out of date.
+        made with; if this one differs, the row is marked out of date. In 1D
+        the spline is not traced again here -- that waits for "Fit" (or
+        Detect), so painting is not held up -- it is marked out of date.
 
         Left as it is on disk when "restrict to regions" is off or there's
         no regions layer; saved as empty when every region was erased."""
@@ -1164,7 +1331,7 @@ class ExperimentListWidget(QWidget):
         layer = self._regions_layer
         if not panel.get_use_mask():
             return
-        if layer is None or not any(layer is l for l in self.viewer.layers):
+        if layer is None or not any(layer is other for other in self.viewer.layers):
             return
         labels = np.asarray(layer.data)
         if labels.shape != self._loaded[1].image.shape[-2:]:
@@ -1177,6 +1344,8 @@ class ExperimentListWidget(QWidget):
             self.progress_label.setText(f"could not save the mask of {entry.image_path.name}: {exc}")
             return
         self.list_view.viewport().update()
+        if panel.get_use_1d():
+            self._mark_path_stale("the regions changed")
 
     # -- Showing a row (off the GUI thread) --
 
@@ -1251,6 +1420,7 @@ class ExperimentListWidget(QWidget):
                 # next run here is restricted to it as a batch run would be.
                 add_regions_layer(self.viewer, labels, regions)
                 self._pick_regions_layer(REGIONS_LAYER_NAME)
+        self._restore_path(item)
 
     def _adopt_bundle_session(self, item: ExperimentItem, loaded: ResultDisplay) -> None:
         """Make a saved bundle on screen a live session, not just a
@@ -1278,6 +1448,10 @@ class ExperimentListWidget(QWidget):
         except Exception as exc:
             self.params_panel.set_detect_status(f"could not resume the saved bundle: {exc}", level="error")
             return
+        # A 1D bundle: the spline its tracks were projected onto (they carry
+        # the path columns, from tracks_1d.parquet).
+        session.path_network = path1d.bundle_network(loaded.bundle_dir)
+        session.path_record = (loaded.manifest.get("params") or {}).get("path_1d")
         self._session = session
         self._session_item = item
         item.entry.has_unsaved_session = False
@@ -1384,15 +1558,369 @@ class ExperimentListWidget(QWidget):
         self.params_panel.set_image_metadata(session.metadata)
         return session
 
+    # -- Diffusion along a path ("restrict to 1D") --
+
+    def _clear_path_state(self) -> None:
+        """Forget the row's path: its image, threshold, spline and their layers
+        (the viewer is cleared separately), and set the 1D row back."""
+        self._path_generation += 1
+        self._path_worker = None
+        self._path_image = None
+        self._path_enhancement = None
+        self._path_network = None
+        self._path_settings_change.stop()
+        for layer in (self._path_layer, self._splines_layer):
+            layer = self._live(layer)
+            if layer is not None:
+                self.viewer.layers.remove(layer)
+        self._path_layer = self._splines_layer = None
+        panel = self.params_panel.regions_panel
+        panel.set_use_1d(False)
+        panel.set_path_image(None)
+        panel.set_path_status("")
+
+    def _restore_path(self, item: ExperimentItem) -> None:
+        """Put a row's path back as it was left (`path.json`, in the movie's
+        mask folder): "restrict to 1D" on, its settings, and its path image
+        traced again in the background."""
+        record = path1d.load_movie_path(item.entry.result_dir)
+        if record is None or not record["enabled"]:
+            return
+        panel = self.params_panel.regions_panel
+        panel.set_path_settings(record["settings"])
+        panel.set_use_1d(True)
+        image = record["path_image"]
+        if image is None or not image.exists():
+            panel.set_path_image(None)
+            panel.set_path_status(
+                f"its path image ({image.name if image else 'none'}) is not there: choose it again", level="error"
+            )
+            return
+        self._start_path(item, image)
+
+    def _ask_path_image(self, item: ExperimentItem) -> Optional[Path]:
+        """The path image, picked in a file dialog that opens in the movie's
+        folder with the movie's `*red*` namesake (or the one chosen before)
+        selected."""
+        entry = item.entry
+        guess = path1d.movie_path_image(entry.result_dir, entry.image_path)
+        start = str(guess) if guess is not None else str(entry.image_path.parent)
+        name, _filter = QFileDialog.getOpenFileName(
+            self,
+            f"Path image for {entry.image_path.name}",
+            start,
+            "Images (*.nd2 *.tif *.tiff *.ims);;All files (*)",
+        )
+        return Path(name) if name else None
+
+    def _on_1d_toggled(self, enabled: bool) -> None:
+        """"restrict to 1D" switched by the user. On: the row's path image
+        (asked for, if it has none yet) is traced and a regions layer is made
+        ready to paint over the dendrite; tracks already linked are projected
+        once the spline is there. Off: the row is 2D again -- its tracks lose
+        their path columns, and `path.json` remembers the image for next time."""
+        item = self.list_view.currentItem()
+        panel = self.params_panel.regions_panel
+        if item is None:
+            panel.set_use_1d(False)
+            return
+        entry = item.entry
+        if not enabled:
+            record = path1d.load_movie_path(entry.result_dir)
+            if record is not None:
+                path1d.save_movie_path(entry.result_dir, record["path_image"], panel.path_settings(), enabled=False)
+            image = self._path_image
+            self._clear_path_state()
+            self._project_session(None)
+            return
+        record = path1d.load_movie_path(entry.result_dir)
+        if record is not None:
+            panel.set_path_settings(record["settings"])
+        image = record["path_image"] if record is not None else None
+        if image is None or not image.exists():
+            image = self._ask_path_image(item)
+        if image is None:
+            panel.set_use_1d(False)
+            panel.set_path_status("no path image chosen: 1D is off", level="caution")
+            return
+        self._start_path(item, image)
+        self._ensure_dendrite_layer()
+
+    def _ensure_dendrite_layer(self) -> None:
+        """A regions layer to paint the dendrite on, made if there is none and
+        named "dendrite", so what is painted on it is named so too (and its
+        results go to `results/dendrite/`) until renamed in the table."""
+        if self._regions_layer is not None:
+            return
+        self._on_new_regions_layer_requested()
+        layer = self._regions_layer
+        if layer is not None and "dendrite" not in {other.name for other in self.viewer.layers}:
+            layer.name = "dendrite"
+
+    def _choose_path_image(self) -> None:
+        item = self.list_view.currentItem()
+        if item is None:
+            return
+        image = self._ask_path_image(item)
+        if image is None:
+            return
+        self.params_panel.regions_panel.set_use_1d(True)
+        self._start_path(item, image)
+        self._ensure_dendrite_layer()
+
+    def _start_path(self, item: ExperimentItem, image_path: Path) -> None:
+        """Record `image_path` as the row's path image and threshold it in the
+        background (`_path_enhance_worker`); the spline is traced when that lands."""
+        panel = self.params_panel.regions_panel
+        settings = panel.path_settings()
+        try:
+            path1d.save_movie_path(item.entry.result_dir, image_path, settings, enabled=True)
+        except Exception as exc:
+            panel.set_path_status(f"could not save the path choice: {exc}", level="error")
+        self._path_image = Path(image_path)
+        panel.set_path_image(self._path_image)
+        panel.set_path_status(f"thresholding the dendrite on {self._path_image.name}…")
+        self._path_generation += 1
+        generation = self._path_generation
+        worker = _path_enhance_worker(self._path_image, settings)
+        worker.returned.connect(
+            lambda enhancement, item=item, g=generation: self._on_path_enhanced(item, g, enhancement)
+        )
+        worker.errored.connect(lambda exc, item=item, g=generation: self._on_path_error(item, g, exc))
+        self._path_worker = worker
+        worker.start()
+
+    def _path_is_current(self, item: ExperimentItem, generation: int) -> bool:
+        return generation == self._path_generation and self.list_view.currentItem() is item
+
+    def _on_path_error(self, item: ExperimentItem, generation: int, exc: Exception) -> None:
+        if not self._path_is_current(item, generation):
+            return
+        self._path_worker = None
+        self.params_panel.regions_panel.set_path_status(f"could not read the path image: {exc}", level="error")
+
+    def _on_path_enhanced(self, item: ExperimentItem, generation: int, enhancement) -> None:
+        if not self._path_is_current(item, generation):
+            return
+        self._path_worker = None
+        panel = self.params_panel.regions_panel
+        shape = self._loaded[1].image.shape[-2:] if self._loaded is not None and self._loaded[0] is item else None
+        if shape is not None and tuple(enhancement.binary.shape) != tuple(shape):
+            panel.set_path_status(
+                f"the path image is {enhancement.binary.shape}, but a movie frame is {tuple(shape)}", level="error"
+            )
+            return
+        self._path_enhancement = enhancement
+        self._show_path_layer(enhancement.image)
+        self._refit_path(item)
+
+    def _show_path_layer(self, image: np.ndarray) -> None:
+        """The path image as a red layer just above the movie, under the regions."""
+        name = f"path: {self._path_image.name}" if self._path_image is not None else "path"
+        layer = self._live(self._path_layer)
+        lo, hi = (float(v) for v in np.percentile(image, [1.0, 99.8]))
+        if layer is None:
+            active = self.viewer.layers.selection.active
+            layer = self.viewer.add_image(
+                image, name=name, colormap="red", blending="additive", opacity=0.8,
+                contrast_limits=(lo, hi if hi > lo else lo + 1),
+            )
+            self.viewer.layers.move(self.viewer.layers.index(layer), 1 if len(self.viewer.layers) > 1 else 0)
+            if active is not None and any(active is other for other in self.viewer.layers):
+                self.viewer.layers.selection.active = active
+            self._path_layer = layer
+        else:
+            layer.data = image
+            layer.name = name
+            layer.contrast_limits = (lo, hi if hi > lo else lo + 1)
+
+    def _show_splines(self, network: Optional[path1d.PathNetwork]) -> None:
+        """The traced spline as a "splines" Shapes layer, cyan, with its
+        bridged gaps over it in orange -- updated in place so painting on the
+        regions layer goes on undisturbed."""
+        paths = network.shapes() if network is not None else []
+        bridged = network.bridged_shapes() if network is not None else []
+        layer = self._live(self._splines_layer)
+        if layer is None:
+            if not paths:
+                return
+            active = self.viewer.layers.selection.active
+            mode = getattr(active, "mode", None)
+            layer = self.viewer.add_shapes(
+                paths + bridged, shape_type="path", name="splines", face_color="transparent",
+                edge_color=["cyan"] * len(paths) + ["orange"] * len(bridged),
+                edge_width=[1.0] * len(paths) + [1.5] * len(bridged),
+            )
+            self._splines_layer = layer
+            if active is not None and any(active is other for other in self.viewer.layers):
+                self.viewer.layers.selection.active = active
+                if mode is not None:
+                    active.mode = mode
+            return
+        layer.selected_data = set()
+        layer.data = []
+        if paths:
+            layer.add_paths(paths, edge_color="cyan", edge_width=1.0)
+        if bridged:
+            layer.add_paths(bridged, edge_color="orange", edge_width=1.5)
+
+    def _refit_path(self, item: Optional[ExperimentItem]) -> None:
+        """Trace the spline within the regions painted now (`path1d.fit_path_network`
+        on the path image's threshold), save it beside the movie's mask
+        (`splines.h5`), draw it, and project any tracks already linked onto it."""
+        panel = self.params_panel.regions_panel
+        if item is None or not panel.get_use_1d() or self._path_enhancement is None:
+            return
+        if self._loaded is None or self._loaded[0] is not item:
+            return
+        layer = self._regions_layer
+        if layer is None or not any(layer is other for other in self.viewer.layers):
+            panel.set_path_status('paint over the dendrite: press "New layer" and paint', level="caution")
+            return
+        labels = np.asarray(layer.data)
+        enhancement = self._path_enhancement
+        if labels.shape != enhancement.binary.shape:
+            panel.set_path_status(
+                f"the regions layer is {labels.shape}, the path image {enhancement.binary.shape}", level="error"
+            )
+            return
+        regions = panel.regions()
+        if regions is None or not regions.table:
+            self._path_network = None
+            self._show_splines(None)
+            panel.set_path_status("paint over the dendrite on the regions layer to trace its spline", level="caution")
+            return
+        settings = panel.path_settings()
+        try:
+            network = path1d.fit_path_network(enhancement, labels, regions, settings, source=str(self._path_image))
+            path1d.save_movie_path(item.entry.result_dir, self._path_image, settings, enabled=True)
+            path1d.write_splines(item.entry.result_dir / path1d.SPLINES_FILENAME, network)
+        except Exception as exc:
+            panel.set_path_status(f"could not trace the spline: {exc}", level="error")
+            return
+        self._path_network = network
+        self._show_splines(network)
+        layer = self._live(self._splines_layer)
+        if layer is not None:  # shown in full, even if it was hidden or dimmed as out of date
+            layer.opacity = 1.0
+            layer.visible = True
+        px = self.params_panel.get_effective_image_scale()[0]
+        length = (
+            units.fmt_unit(network.total_length_px * px, units.UM) if px else f"{network.total_length_px:.0f} px"
+        )
+        fallback = sum(c.from_mask for c in network.components)
+        note = f" ({fallback} from the painted pixels: the threshold found nothing there)" if fallback else ""
+        if settings.tracer == "skeleton":
+            n_bridges, n_junctions = network.n_bridges, len(network.junctions)
+            if n_bridges:
+                bridged = units.fmt_unit(network.bridged_px * px, units.UM) if px else f"{network.bridged_px:.0f} px"
+                note += f" · {n_bridges} gap{'s' if n_bridges != 1 else ''} bridged ({bridged}, orange)"
+            if n_junctions:
+                note += f" · {n_junctions} junction{'s' if n_junctions != 1 else ''}"
+        if network.segments:
+            panel.set_path_status(
+                f"spline: {len(network)} segment{'s' if len(network) != 1 else ''} · {length}{note} · saved",
+                level="ok",
+            )
+        else:
+            panel.set_path_status("no spline could be traced within the painted regions", level="error")
+        self._project_session(network)
+
+    def _on_path_settings_changed(self) -> None:
+        """A spline setting was edited: the spline is out of date until "Fit"
+        (or Detect) traces it again."""
+        self._mark_path_stale("a tracer setting changed")
+
+    def _mark_path_stale(self, reason: str) -> None:
+        """The drawn spline no longer matches the regions or settings: dim it
+        and say so. Tracing takes about a second per region, so it waits for
+        "Fit" -- and Detect traces it anyway, on the mask as it is then."""
+        panel = self.params_panel.regions_panel
+        if not panel.get_use_1d() or self._path_enhancement is None:
+            return
+        layer = self._live(self._splines_layer)
+        if layer is not None:
+            layer.opacity = 0.35
+        panel.set_path_status(f'{reason}: press "Fit" to trace the spline again (Detect also traces it)',
+                              level="caution")
+
+    def _project_session(self, network: Optional[path1d.PathNetwork]) -> None:
+        """Bring the session's linked tracks onto `network` (None: off the path,
+        back to 2D) -- only when that changes them, so reopening a 1D bundle
+        does not mark it unsaved."""
+        session = self._session
+        if session is None or session.tracks_df is None or session.tracks_df.height == 0:
+            if session is not None:
+                session.path_network = network
+            return
+        if network is None or not network.segments:
+            if not path1d.has_path_columns(session.tracks_df):
+                session.path_network = session.path_record = None
+                return
+            session.tracks_df = session.tracks_df.drop(
+                [c for c in path1d.PATH_COLUMNS if c in session.tracks_df.columns]
+            )
+            session.path_network = session.path_record = None
+            note = "back to 2D -- the tracks are no longer projected onto a path"
+        else:
+            if session.labels is not None:
+                # The session's own regions' share of the spline, laid out from zero, as its bundles
+                # are saved (`_session_outputs`): tracing the movie's spline again with a region's
+                # bundle open -- it is traced on the movie's whole mask -- must not move that region's
+                # tracks along the path by the other regions' lengths, or its saved analysis goes stale.
+                network = network.within(present_labels(session.labels))
+            projected = path1d.project_tracks(session.tracks_df, network)
+            had = [c for c in path1d.PATH_COLUMNS if c in session.tracks_df.columns]
+            same = path1d.has_path_columns(session.tracks_df) and projected.select(had).equals(
+                session.tracks_df.select(had)
+            )
+            session.path_network = network
+            session.path_record = network.record(session.pixel_size_um)
+            if same and len(had) == len(path1d.PATH_COLUMNS):
+                return
+            session.tracks_df = projected
+            if same:
+                # A bundle saved before the across-path offset: only that column is new, the
+                # projection is the saved one, so nothing is unsaved.
+                self._track_cache = None
+                self.params_panel.set_track_filter_source(self._track_tables()[0])
+                self._update_tracks_layer(new_data=True)
+                return
+            note = "tracks projected onto the spline as it is now -- save to keep it"
+        self._track_cache = None
+        self.params_panel.set_track_filter_source(self._track_tables()[0])
+        self._update_tracks_layer(new_data=True)
+        self._mark_unsaved()
+        self.params_panel.set_save_status(note, level="caution")
+
     def _region_layers(self) -> list[Labels]:
         """Every Labels layer in the viewer, top of napari's layer list
         first -- the candidates for the regions picker."""
         return [layer for layer in reversed(self.viewer.layers) if isinstance(layer, Labels)]
 
     def _on_region_layer_chosen(self, name: str) -> None:
+        """A layer picked in the regions dropdown: it becomes the regions
+        layer, and is selected in napari's layer list with the paint brush on
+        -- napari paints on the layer selected there, so otherwise strokes
+        would land on whichever layer was selected before."""
         layer = self.viewer.layers[name] if name in self.viewer.layers else None
         self._regions_layer = layer if isinstance(layer, Labels) else None
         self.params_panel.regions_panel.set_layer(self._regions_layer)
+        if self._regions_layer is not None and self.viewer.layers.selection.active is not self._regions_layer:
+            self.viewer.layers.selection.active = self._regions_layer
+            self._regions_layer.mode = "paint"
+
+    def _on_active_layer_changed(self, event=None) -> None:
+        """A Labels layer selected in napari's layer list becomes the regions
+        layer too (its name in the dropdown), so the two never disagree about
+        which layer is being painted. Other layers selected change nothing."""
+        layer = self.viewer.layers.selection.active
+        if not isinstance(layer, Labels) or layer is self._regions_layer:
+            return
+        if not any(layer is other for other in self._region_layers()):
+            return
+        self._regions_layer = layer
+        self._on_region_layers_changed()
 
     def _on_region_layers_changed(self, event=None) -> None:
         """Push the current Labels layer names into the regions picker,
@@ -1404,7 +1932,7 @@ class ExperimentListWidget(QWidget):
         layers = self._region_layers()
         for layer in layers:
             layer.events.name.connect(self._on_region_layers_changed)
-        if self._regions_layer is not None and not any(self._regions_layer is l for l in layers):
+        if self._regions_layer is not None and not any(self._regions_layer is other for other in layers):
             self._regions_layer = None
         if self._regions_layer is None and layers:
             self._regions_layer = layers[0]
@@ -1463,7 +1991,7 @@ class ExperimentListWidget(QWidget):
         frame, or nothing is painted on it yet."""
         panel = self.params_panel.regions_panel
         layer = self._regions_layer
-        if layer is None or not any(layer is l for l in self.viewer.layers):
+        if layer is None or not any(layer is other for other in self.viewer.layers):
             raise ValueError('no regions layer — press "New layer" and paint, or pick one')
         labels = np.asarray(layer.data)
         if labels.shape != tuple(shape):
@@ -1544,6 +2072,17 @@ class ExperimentListWidget(QWidget):
             except Exception as exc:
                 self.params_panel.set_detect_status(f"error: {exc}", level="error")
                 return
+        session.path_network = session.path_record = None
+        if self.params_panel.regions_panel.get_use_1d():
+            # Along a path: the spline, traced on the mask as it is now.
+            self._refit_path(item)
+            if self._path_network is None or not self._path_network.segments:
+                self.params_panel.set_detect_status(
+                    "error: no spline traced yet -- choose the path image and paint over the dendrite",
+                    level="error",
+                )
+                return
+            session.path_network = self._path_network
 
         # The Detect tab's sigma box, always -- not `session.sigma` from
         # some earlier run, so the number on screen is the one that ran.
@@ -1692,6 +2231,24 @@ class ExperimentListWidget(QWidget):
         return "\n" + " · ".join(parts) + f"  ({len(session.regions.table)} regions)"
 
     @staticmethod
+    def _path_track_text(session: PipelineSession) -> str:
+        """A 1D run's projection, for the Track status: how many tracks went on
+        the spline, on how many segments, and how far off it they sit."""
+        tracks = session.tracks_df
+        if session.path_network is None or tracks is None or not path1d.has_path_columns(tracks):
+            return ""
+        on = tracks.filter(pl.col("path_s_px").is_not_null())
+        if on.height == 0:
+            return "\nalong the path: no track is in a region with a spline"
+        n = on["track_id"].n_unique()
+        segments = on["path_segment"].n_unique()
+        dist = on["path_dist_px"].median()
+        return (
+            f"\nalong the path (1D): {n} tracks on {segments} of {len(session.path_network)} segments, "
+            f"median {dist:.1f} px off the spline"
+        )
+
+    @staticmethod
     def _region_track_text(session: PipelineSession) -> str:
         """One short line per region class for the Track status -- each
         class's own D is the number worth reading, not only the pooled one."""
@@ -1733,6 +2290,15 @@ class ExperimentListWidget(QWidget):
         self.progress_label.setText(f"Linking: {item.entry.image_path.name}")
         emitter = _ProgressEmitter()
         emitter.updated.connect(self._on_progress)
+        network = None
+        if self.params_panel.regions_panel.get_use_1d():
+            network = self._path_network
+            if network is None or not network.segments:
+                self.params_panel.set_track_status(
+                    "error: no spline traced yet -- choose the path image and paint over the dendrite",
+                    level="error",
+                )
+                return
         worker = _run_track_worker(
             session,
             self.params_panel.get_search_radius(),
@@ -1744,6 +2310,7 @@ class ExperimentListWidget(QWidget):
             # (see run_track_step's docstring).
             self.params_panel.get_point_filters(),
             emitter,
+            network,
         )
         self._start_step_worker(worker, lambda s, item=item: self._on_track_finished(item, s))
 
@@ -1787,8 +2354,9 @@ class ExperimentListWidget(QWidget):
         right_text = f"  links right ≈ {100 * p_right:.0f}%" if p_right is not None else ""
         self.params_panel.set_track_status(
             f"{n_tracks} tracks  D ≈ {units.fmt(summary.get('D_est_um2_s'), 'D_est_um2_s')}"
+            f"{' (2D, before projection)' if session.path_network is not None else ''}"
             f"{radius_text}{right_text}{filtered}"
-            f"{self._region_track_text(session)}\n{message}",
+            f"{self._region_track_text(session)}{self._path_track_text(session)}\n{message}",
             level=level,
         )
 
@@ -1943,6 +2511,8 @@ class ExperimentListWidget(QWidget):
         # What each `region` label on the layers' rows is (see
         # `napari_gemscape2.regions.label_points`).
         metadata["region_classes"] = region_classes(session.regions if session else None)
+        # A 1D run's spline, for the diffusion widget's kymographs.
+        metadata["path_network"] = session.path_network if session is not None else None
         return metadata
 
     def _update_points_layer(self, new_data: bool = False) -> None:
@@ -2102,6 +2672,19 @@ class ExperimentListWidget(QWidget):
                 own = region_params(
                     params, region, n_points=points.height, n_tracks=n_tracks, alone=len(outputs) == 1
                 )
+            # A 1D run: this bundle's share of the spline (its regions'
+            # segments, at their ids, laid out from zero), recorded and saved
+            # with it, its tracks' arc lengths laid out to match.
+            network = session.path_network
+            if network is not None and (tracks is None or path1d.has_path_columns(tracks)):
+                if labels is not None:
+                    network = network.within(present_labels(labels))
+                    if tracks is not None:
+                        tracks = path1d.lay_out_tracks(tracks, network)
+                own = {**own, "path_1d": network.record(session.pixel_size_um)}
+            else:
+                network = None
+                own = {**own, "path_1d": None}
             manifest = build_manifest(
                 result_id=result_dir.name,
                 source_image_path=entry.image_path,
@@ -2112,6 +2695,15 @@ class ExperimentListWidget(QWidget):
                 write_detection_result(result_dir, points, manifest, labels=labels, regions=regions)
             else:
                 write_result(result_dir, points, tracks, manifest, labels=labels, regions=regions)
+            if network is not None:
+                # The spline and the kymographs of every segment: the first
+                # look at a 1D run, before any diffusion analysis.
+                path1d.write_bundle_path_outputs(
+                    result_dir, network, tracks, session.image, session.pixel_size_um, session.dt_s,
+                    enhancement=self._path_enhancement, labels=labels, title=result_dir.name,
+                )
+            else:
+                clear_bundle_path_outputs(result_dir)
             written.append((region, result_dir, points.height, n_tracks))
         return written
 
@@ -2209,7 +2801,8 @@ class ExperimentListWidget(QWidget):
 
         item.entry.has_unsaved_session = False
         note = self._after_save(item, session, written, "tracks")
-        self.params_panel.set_save_status(note, level="ok")
+        stale = _stale_analyses(written)
+        self.params_panel.set_save_status(note + stale, level="caution" if stale else "ok")
         # This bundle's points.parquet is now exactly what a "Save
         # detections" would write anyway -- disabled so pressing it
         # afterwards, unchanged, can't delete the tracks.parquet just
@@ -2254,7 +2847,8 @@ class ExperimentListWidget(QWidget):
         still_unsaved = session.tracks_df is not None and session.tracks_df.height > 0
         item.entry.has_unsaved_session = still_unsaved
         note = self._after_save(item, session, written, "detections")
-        self.params_panel.set_detect_save_status(note, level="ok")
+        stale = _stale_analyses(written)
+        self.params_panel.set_detect_save_status(note + stale, level="caution" if stale else "ok")
         if len(written) == 1 or not still_unsaved:
             self._show_saved(item, written, note, tracks=False)
         else:
@@ -2345,6 +2939,8 @@ class ExperimentListWidget(QWidget):
         self.params_panel.set_track_filter_source(metrics)
         self.params_panel.set_point_filters(_filter_spec(params.get("point_filters")))
         self.params_panel.set_track_filters(_filter_spec(params.get("track_filters")))
+        # And the detect and track settings it was made with, in place of the last movie's.
+        self.params_panel.set_run_settings(loaded.manifest)
         n_tracks = params.get("n_tracks")
         self.params_panel.set_save_status(
             f"saved bundle — {n_tracks} tracks" if n_tracks is not None else "saved bundle",
@@ -2450,11 +3046,12 @@ def _run_track_worker(
     exclude_flags: int,
     point_filters: dict,
     emitter: _ProgressEmitter,
+    network: Optional[path1d.PathNetwork] = None,
 ) -> PipelineSession:
     def progress_cb(done: int, total: int, stage: str) -> None:
         emitter.updated.emit(done, total, stage)
 
-    return run_track_step(
+    session = run_track_step(
         session,
         search_radius,
         switch_cost,
@@ -2463,3 +3060,15 @@ def _run_track_worker(
         point_filters=point_filters,
         progress_callback=progress_cb,
     )
+    # Along a path: every track projected onto the spline.
+    session.path_network = network
+    session.path_record = network.record(session.pixel_size_um) if network is not None else None
+    if network is not None:
+        session.tracks_df = path1d.project_tracks(session.tracks_df, network)
+    return session
+
+
+@thread_worker(start_thread=False, ignore_errors=True)
+def _path_enhance_worker(image_path: Path, settings: path1d.PathSettings) -> path1d.PathEnhancement:
+    """The path image read and thresholded (`path1d.enhance_path_image`): the slow part of tracing it."""
+    return path1d.enhance_path_image(path1d.load_path_image(image_path), settings)

@@ -43,13 +43,16 @@ from typing import Iterable, Optional, Sequence
 import numpy as np
 import polars as pl
 
+from napari_gemscape2 import path1d
 from napari_gemscape2.pipeline import (
     DEFAULT_CAMERA_KWARGS,
     DEFAULT_DETECT_KWARGS,
     DetectTrackParams,
     ProgressCallback,
+    apply_track_filters,
     detect_track_params_from_manifest,
-    run_detect_track,
+    run_detect_track_session,
+    session_manifest_extra,
 )
 from napari_gemscape2.regions import Regions, keep_classes, label_points
 from napari_gemscape2.results import (
@@ -63,6 +66,7 @@ from napari_gemscape2.results import (
     result_class_names,
     same_mask,
     write_result,
+    write_text,
 )
 
 
@@ -264,7 +268,12 @@ def detect_track_bundle(
     bundle written to a region's own results folder
     (`region_results_root`)."""
     labels, regions = movie_mask(mask_dir or result_dir, region_classes)
-    points_df, tracks_df, manifest_extra = run_detect_track(
+    network = enhancement = None
+    if params.path_1d is not None:
+        # Along a path: traced within the run's regions (fitted afresh, with
+        # the template's settings, so every movie is traced the same way).
+        network, enhancement = run_path_network(mask_dir or result_dir, image_path, labels, regions, params.path_1d)
+    session = run_detect_track_session(
         image_path,
         params,
         pixel_size_um=pixel_size_um,
@@ -275,6 +284,14 @@ def detect_track_bundle(
         labels=labels,
         regions=regions,
     )
+    if network is not None:
+        session.tracks_df = path1d.project_tracks(session.tracks_df, network)
+        # A cut on the distance off the path (`mean_path_dist_px`) needed the projection.
+        session.tracks_df = apply_track_filters(session.tracks_df, params.track_filters, session.pixel_size_um,
+                                                session.dt_s)
+        session.path_network = network
+        session.path_record = network.record(session.pixel_size_um)
+    manifest_extra = session_manifest_extra(session)
     # What makes this bundle's mask differ from the movie's own, when it
     # does (`results.mask_is_stale` reads it).
     manifest_extra["region_classes"] = list(region_classes) if region_classes else None
@@ -284,8 +301,54 @@ def detect_track_bundle(
         params=manifest_extra,
         packages=packages,
     )
-    write_result(result_dir, points_df, tracks_df, manifest, labels=labels, regions=regions)
+    write_result(result_dir, session.points_df, session.tracks_df, manifest, labels=labels, regions=regions)
+    if network is not None:
+        # The spline, its check plot and the kymographs: the first look at a
+        # 1D run, before any diffusion analysis.
+        path1d.write_bundle_path_outputs(
+            result_dir, network, session.tracks_df, session.image, session.pixel_size_um, session.dt_s,
+            enhancement=enhancement, labels=labels, title=result_dir.name,
+        )
+    else:
+        clear_bundle_path_outputs(result_dir)
     return manifest_extra
+
+
+def run_path_network(
+    mask_dir: Path,
+    image_path: Path,
+    labels: Optional[np.ndarray],
+    regions: Optional[Regions],
+    settings: dict,
+) -> tuple["path1d.PathNetwork", Optional["path1d.PathEnhancement"]]:
+    """The path network a 1D run of this movie projects onto, within `labels`: traced on the movie's path
+    image (`path1d.movie_path_image`: the one chosen in the widget, else one found by name) with `settings`.
+    Without a path image, the movie's saved `splines.h5` is used if it has one. Raises ValueError for a movie
+    with neither, or a run without regions (the path is traced within painted regions only)."""
+    if labels is None:
+        raise ValueError("a run along a path needs the dendrite painted as a region in the movie's mask")
+    settings = path1d.PathSettings.from_record(settings)
+    image = path1d.movie_path_image(mask_dir, image_path)
+    if image is None:
+        saved = Path(mask_dir) / path1d.SPLINES_FILENAME
+        if saved.exists():
+            return path1d.read_splines(saved).within(np.unique(labels[labels > 0])), None
+        raise ValueError("no path image for this movie: choose one with \"restrict to 1D\" in the Detect tab, "
+                         "or put a *_red file named after the movie beside it")
+    enhancement = path1d.enhance_path_image(path1d.load_path_image(image), settings)
+    network = path1d.fit_path_network(enhancement, labels, regions, settings, source=str(image))
+    if not network.segments:
+        raise ValueError(f"no spline could be traced on {image.name} within the painted regions")
+    return network, enhancement
+
+
+def clear_bundle_path_outputs(result_dir: Path) -> None:
+    """Remove a 1D run's files from a bundle now written in 2D."""
+    import shutil
+
+    for name in (path1d.SPLINES_FILENAME, path1d.SPLINES_PLOT_FILENAME, path1d.KYMOGRAPH_INDEX_FILENAME):
+        (Path(result_dir) / name).unlink(missing_ok=True)
+    shutil.rmtree(Path(result_dir) / path1d.KYMOGRAPH_DIRNAME, ignore_errors=True)
 
 
 def _settings_key(params: DetectTrackParams) -> dict:
@@ -409,4 +472,4 @@ def write_batch_config(
             f"path = {s(_relative(image_path, base, anchor))}",
             f"result_id = {s(result_id)}",
         ]
-    config_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    write_text(config_path, "\n".join(lines) + "\n")

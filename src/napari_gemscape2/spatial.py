@@ -69,7 +69,15 @@ def spatial_options(n_classes: Optional[int] = None, n_shuffles: int = N_SHUFFLE
 
 def positions_um(base: pl.DataFrame, pixel_size_um: float) -> pl.DataFrame:
     """Each track's centroid in µm (`track_id`, `x_um`, `y_um`) from the widget's per-track table, whose
-    centroids are in pixels (`diffusion.base_track_table`)."""
+    centroids are in pixels (`diffusion.base_track_table`). A 1D run's tracks are placed by their mean arc
+    length along the path instead (`x_um`, with `y_um` 0), so neighbours on the Potts graph are neighbours
+    along the path, and two branches that pass close in the image are not."""
+    if "path_s_px" in base.columns:
+        return base.select(
+            pl.col("track_id").cast(pl.Int64),
+            (pl.col("path_s_px") * pixel_size_um).alias("x_um"),
+            pl.lit(0.0).alias("y_um"),
+        ).drop_nulls()
     return base.select(
         pl.col("track_id").cast(pl.Int64),
         (pl.col("x_px") * pixel_size_um).alias("x_um"),

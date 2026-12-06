@@ -35,6 +35,17 @@ fills the layer picker (`set_layer_choices`), creates new layers on
 `newLayerRequested`, and hands the chosen layer back with `set_layer`.
 `regionsEdited` tells it the regions changed -- painted, erased or
 renamed -- so it can save the movie's mask.
+
+"restrict to 1D", beside "restrict to regions", analyzes diffusion along a
+path (`napari_gemscape2.path1d`): it asks the host for a second image, the
+path the particles move along (`pathImageRequested`), and the regions
+painted over the dendrite on it are then both what detection is
+restricted to and where the spline is traced. Switching it on switches
+"restrict to regions" on too. Its rows hold the path image's name, the
+tracer (skeleton or centre line, `path1d.PathSettings.tracer`), the
+settings worth reaching for with it (`path_settings`) and a status line;
+`oneDToggled` and `pathSettingsChanged` tell the host, and "Fit"
+(`refitRequested`) has it trace and save the spline.
 """
 
 from __future__ import annotations
@@ -49,15 +60,20 @@ from qtpy.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
     QComboBox,
+    QDoubleSpinBox,
     QHBoxLayout,
     QHeaderView,
+    QLabel,
     QPushButton,
+    QSizePolicy,
+    QSpinBox,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
 
+from napari_gemscape2.path1d import PathSettings
 from napari_gemscape2.regions import Region, Regions, default_class, present_labels, sync_table
 
 METADATA_KEY = "regions"
@@ -116,6 +132,12 @@ class RegionsPanel(QWidget):
     newLayerRequested = Signal()
     layerChosen = Signal(str)
     regionsEdited = Signal()
+    # "restrict to 1D": switched on or off by the user, the "Path image…"
+    # button, the spline settings edited, and "Fit" pressed.
+    oneDToggled = Signal(bool)
+    pathImageRequested = Signal()
+    pathSettingsChanged = Signal()
+    refitRequested = Signal()
 
     def __init__(self) -> None:
         super().__init__()
@@ -135,8 +157,79 @@ class RegionsPanel(QWidget):
             "boundary, with link parameters fitted per class. Check it to show\n"
             "the regions layer picker and table."
         )
+        self.use_1d = QCheckBox("restrict to 1D")
+        self.use_1d.setToolTip(
+            "Diffusion along a path. Asks for a second image of the path the particles\n"
+            "move along (a dendrite's red channel), from the movie's folder; paint the\n"
+            "dendrite over on the regions layer. Detection is restricted to the painted\n"
+            "regions, a spline is traced along the dendrite within them and saved with the\n"
+            "mask, and each track is projected onto it: the diffusion analysis is then 1D,\n"
+            "along the path, and the saved results carry kymographs of every segment."
+        )
+        self.use_1d.toggled.connect(self._on_1d_toggled)
+        self.path_label = QLabel("no path image")
+        self.path_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.path_button = QPushButton("Path image…")
+        self.path_button.setToolTip("Choose the image the path is traced on (opens in the movie's folder).")
+        self.path_button.clicked.connect(self.pathImageRequested.emit)
+        self.tracer_box = QComboBox()
+        self.tracer_box.addItem("skeleton", "skeleton")
+        self.tracer_box.addItem("centre line", "centerline")
+        self.tracer_box.setToolTip(
+            "skeleton: the dendrite thinned to a graph of branches and junctions, short gaps\n"
+            "bridged, each strand centred on a Gaussian fitted across the dendrite.\n"
+            "centre line: strip centroids along each piece's longer axis and a smoothing\n"
+            "spline (gems_pvddendrites_workflow.py)."
+        )
+        self.bridge_box = QDoubleSpinBox()
+        self.bridge_box.setRange(0.0, 500.0)
+        self.bridge_box.setDecimals(0)
+        self.bridge_box.setSingleStep(10.0)
+        self.bridge_box.setToolTip(
+            "The longest gap in the thresholded dendrite bridged (px); 0 bridges none.\n"
+            "A gap is bridged only along a straight, bright route that continues the pieces\n"
+            "either side; bridged stretches are drawn orange on the splines layer."
+        )
+        self.smoothing_box = QDoubleSpinBox()
+        self.smoothing_box.setRange(0.0, 1.0e6)
+        self.smoothing_box.setDecimals(0)
+        self.smoothing_box.setSingleStep(50.0)
+        self.smoothing_box.setToolTip("The spline's smoothing (scipy splprep's s): higher is smoother.")
+        self.gap_box = QDoubleSpinBox()
+        self.gap_box.setRange(0.1, 50.0)
+        self.gap_box.setDecimals(1)
+        self.gap_box.setSingleStep(0.5)
+        self.gap_box.setToolTip(
+            "The spline is cut where it strays farther than this (px) from the\n"
+            "thresholded dendrite: a gap in the dendrite splits it into segments."
+        )
+        self.band_box = QSpinBox()
+        self.band_box.setRange(1, 41)
+        self.band_box.setToolTip("Kymographs: the brightest pixel across a band this wide (px) around the spline.")
+        self.fit_button = QPushButton("Fit")
+        self.fit_button.setToolTip(
+            "Trace the spline on the regions as painted now, with these settings. Painting\n"
+            "and editing the settings only mark it out of date (dimmed), so painting is not\n"
+            "held up; Detect traces it too, on the mask as it is then."
+        )
+        self.fit_button.clicked.connect(self.refitRequested.emit)
+        self.path_status = QLabel("")
+        self.path_status.setWordWrap(True)
+        self.path_status.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.path_status.setStyleSheet("color: gray; font-size: 11px;")
+        self._path_settings = PathSettings()
+        self.set_path_settings(self._path_settings)
+        for box in (self.smoothing_box, self.gap_box, self.band_box, self.bridge_box):
+            box.valueChanged.connect(self.pathSettingsChanged.emit)
+        self.tracer_box.currentIndexChanged.connect(self._on_tracer_changed)
+
         self.layer_picker = QComboBox()
-        self.layer_picker.setToolTip("Which Labels layer holds the regions.")
+        self.layer_picker.setToolTip(
+            "Which Labels layer holds the regions (one is used per run). Picking one\n"
+            "selects it in napari's layer list, ready to paint; selecting a Labels\n"
+            "layer there picks it here. For several kinds of region (primary and\n"
+            "secondary dendrites, say), paint them on one layer with \"+\"."
+        )
         self.layer_picker.currentTextChanged.connect(self._on_picker_changed)
         self.new_layer_button = QPushButton("New layer")
         self.new_layer_button.setToolTip(
@@ -146,7 +239,11 @@ class RegionsPanel(QWidget):
         self.new_layer_button.clicked.connect(self.newLayerRequested.emit)
 
         self.add_button = QPushButton("+")
-        self.add_button.setToolTip("Paint with the next free label, as a new region to name in its row.")
+        self.add_button.setToolTip(
+            "Paint with the next free label, as a new region to name in its row --\n"
+            "e.g. primary and secondary dendrites on one layer, each its own region\n"
+            "(its own results folder, and in 1D its own spline segments)."
+        )
         self.add_button.clicked.connect(self._add_region)
         self.remove_button = QPushButton("\u2212")
         self.remove_button.setToolTip(
@@ -189,12 +286,48 @@ class RegionsPanel(QWidget):
         body.addLayout(top)
         body.addLayout(buttons)
         body.addWidget(self.table)
+        # The 1D row: the path image, then the spline's settings.
+        self._path_body = QWidget()
+        path_layout = QVBoxLayout(self._path_body)
+        path_layout.setContentsMargins(0, 0, 0, 0)
+        path_layout.setSpacing(2)
+        image_row = QHBoxLayout()
+        image_row.setContentsMargins(0, 0, 0, 0)
+        image_row.addWidget(self.path_label, 1)
+        image_row.addWidget(self.path_button)
+        tracer_row = QHBoxLayout()
+        tracer_row.setContentsMargins(0, 0, 0, 0)
+        tracer_row.addWidget(QLabel("tracer"))
+        tracer_row.addWidget(self.tracer_box)
+        tracer_row.addWidget(self.fit_button)
+        tracer_row.addStretch()
+        spline_row = QHBoxLayout()
+        spline_row.setContentsMargins(0, 0, 0, 0)
+        self._tracer_labels = {}
+        for text, box in (("bridge ≤ px", self.bridge_box), ("smooth", self.smoothing_box), ("gap px", self.gap_box),
+                          ("band px", self.band_box)):
+            label = QLabel(text)
+            self._tracer_labels[box] = label
+            spline_row.addWidget(label)
+            spline_row.addWidget(box)
+        spline_row.addStretch()
+        path_layout.addLayout(image_row)
+        path_layout.addLayout(tracer_row)
+        path_layout.addLayout(spline_row)
+        path_layout.addWidget(self.path_status)
+        checks = QHBoxLayout()
+        checks.setContentsMargins(0, 0, 0, 0)
+        checks.addWidget(self.use_mask)
+        checks.addWidget(self.use_1d)
+        checks.addStretch()
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(2)
-        layout.addWidget(self.use_mask)
+        layout.addLayout(checks)
+        layout.addWidget(self._path_body)
         layout.addWidget(self._body)
-        self.use_mask.toggled.connect(self._sync_enabled)
+        self.use_mask.toggled.connect(self._on_mask_toggled)
+        self._show_tracer_boxes()
         self._sync_enabled()
 
     # -- what the host reads --
@@ -204,6 +337,84 @@ class RegionsPanel(QWidget):
 
     def set_use_mask(self, enabled: bool) -> None:
         self.use_mask.setChecked(enabled)
+
+    # -- restrict to 1D --
+
+    def get_use_1d(self) -> bool:
+        return self.use_1d.isChecked()
+
+    def set_use_1d(self, enabled: bool) -> None:
+        """Set "restrict to 1D" without telling the host (`oneDToggled` is the user's switch); on also
+        switches "restrict to regions" on."""
+        blocked = self.use_1d.blockSignals(True)
+        self.use_1d.setChecked(enabled)
+        self.use_1d.blockSignals(blocked)
+        if enabled:
+            self.use_mask.setChecked(True)
+        self._sync_enabled()
+
+    def path_settings(self) -> PathSettings:
+        """The spline settings: the boxes' values over the rest of the movie's saved ones."""
+        settings = PathSettings.from_record(self._path_settings.record())
+        settings.tracer = str(self.tracer_box.currentData())
+        settings.max_bridge_px = float(self.bridge_box.value())
+        settings.spline_smoothing = float(self.smoothing_box.value())
+        settings.gap_threshold_px = float(self.gap_box.value())
+        settings.kymograph_band_px = int(self.band_box.value())
+        return settings
+
+    def set_path_settings(self, settings: PathSettings) -> None:
+        self._path_settings = PathSettings.from_record(settings.record())
+        for box, value in ((self.smoothing_box, settings.spline_smoothing), (self.gap_box, settings.gap_threshold_px),
+                           (self.band_box, settings.kymograph_band_px), (self.bridge_box, settings.max_bridge_px)):
+            blocked = box.blockSignals(True)
+            box.setValue(value)
+            box.blockSignals(blocked)
+        blocked = self.tracer_box.blockSignals(True)
+        self.tracer_box.setCurrentIndex(max(self.tracer_box.findData(settings.tracer), 0))
+        self.tracer_box.blockSignals(blocked)
+        self._show_tracer_boxes()
+
+    def _show_tracer_boxes(self) -> None:
+        """Only the boxes the chosen tracer reads: the bridge for the skeleton, smoothing and gap for the
+        centre line."""
+        skeleton = self.tracer_box.currentData() == "skeleton"
+        labels = getattr(self, "_tracer_labels", {})  # not yet made while __init__ sets the defaults
+        for box, visible in ((self.bridge_box, skeleton), (self.smoothing_box, not skeleton),
+                             (self.gap_box, not skeleton)):
+            box.setVisible(visible)
+            if box in labels:
+                labels[box].setVisible(visible)
+
+    def _on_tracer_changed(self) -> None:
+        self._show_tracer_boxes()
+        self.pathSettingsChanged.emit()
+
+    def set_path_image(self, path) -> None:
+        """Name the path image in the 1D row (None: none chosen)."""
+        if path is None:
+            self.path_label.setText("no path image")
+            self.path_label.setToolTip("")
+        else:
+            self.path_label.setText(f"path: {path.name}")
+            self.path_label.setToolTip(str(path))
+
+    def set_path_status(self, text: str, level: str = "neutral") -> None:
+        color = {"error": "#ef4444", "caution": "#f59e0b", "ok": "#22c55e"}.get(level, "gray")
+        self.path_status.setStyleSheet(f"color: {color}; font-size: 11px;")
+        self.path_status.setText(text)
+
+    def _on_1d_toggled(self, enabled: bool) -> None:
+        if enabled and not self.use_mask.isChecked():
+            self.use_mask.setChecked(True)
+        self._sync_enabled()
+        self.oneDToggled.emit(enabled)
+
+    def _on_mask_toggled(self, enabled: bool) -> None:
+        # 1D is within regions: without them it goes off too.
+        if not enabled and self.use_1d.isChecked():
+            self.use_1d.setChecked(False)
+        self._sync_enabled()
 
     def layer_name(self) -> Optional[str]:
         return self.layer_picker.currentText() or None
@@ -404,6 +615,7 @@ class RegionsPanel(QWidget):
 
     def _sync_enabled(self) -> None:
         self._body.setVisible(self.use_mask.isChecked())
+        self._path_body.setVisible(self.use_1d.isChecked())
         has_layer = self._layer is not None
         self.layer_picker.setEnabled(self.layer_picker.count() > 0)
         for widget in (self.add_button, self.remove_button, self.table):

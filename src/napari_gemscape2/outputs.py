@@ -189,10 +189,13 @@ def analysis_outputs(
     result_id: Optional[str],
     pixel_size_um: float,
     frame_shape_px: Optional[tuple[int, int]],
+    path_network=None,
 ) -> tuple[dict, dict]:
     """`(summary, tables)`: `diffusion_summary.json`'s record of the runs (the caller adds the filters and the
     packages) and `results.write_diffusion_results`' tables, but the per-track summary. Every deconvolution
-    they read is computed here if it is not cached yet."""
+    they read is computed here if it is not cached yet. A 1D run's class map (its positions are arc lengths)
+    is drawn along `path_network`, the bundle's spline (`path1d.class_map_along_path`); without one it is
+    left out."""
     summary: dict = {}
     tables: dict = {}
     groups = output_groups(ids, by_class, spatial)
@@ -202,8 +205,13 @@ def analysis_outputs(
     if spatial is not None:
         summary["spatial"] = spatial_record(spatial)
         tables["spatial_classes"] = spatial.probabilities()
-        if spatial.patterned:
+        along_path = bool(len(spatial.xy_um)) and not np.any(spatial.xy_um[:, 1])
+        if spatial.patterned and not along_path:
             tables["spatial_class_map"] = class_map(spatial, pixel_size_um, frame_shape_px)
+        elif spatial.patterned and path_network is not None and frame_shape_px is not None:
+            from napari_gemscape2.path1d import class_map_along_path
+
+            tables["spatial_class_map"] = class_map_along_path(spatial, path_network, pixel_size_um, frame_shape_px)
     if fbm is not None:
         summary["alpha_D"] = fbm_record(fbm, ids, by_class)
         tables["loglik_alpha_D"] = fbm_loglik_table(fbm)

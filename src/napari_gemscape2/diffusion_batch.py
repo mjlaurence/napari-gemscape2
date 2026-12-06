@@ -43,12 +43,14 @@ from napari_gemscape2.diffusion import (
     posterior_options,
     posterior_results_table,
     region_class_groups,
+    saved_layouts,
     tracks_fingerprint,
     tracks_summary_table,
     tracks_to_diffusionkit_df,
 )
 from napari_gemscape2.fbm import analyze_fbm, fbm_options, joint_grid
 from napari_gemscape2.outputs import analysis_outputs
+from napari_gemscape2.path1d import bundle_network
 from napari_gemscape2.pipeline import FilterSpec, track_features_df
 from napari_gemscape2.regions import Regions
 from napari_gemscape2.results import (
@@ -282,10 +284,13 @@ def analysis_is_current(result_dir: str | Path, settings: DiffusionSettings) -> 
         if replace(was, exposure_s=settings.exposure_s) != settings:
             return False
         bundle = _bundle_tracks(result_dir, settings)
+        # Either arc-length layout of a 1D bundle (`diffusion.saved_layouts`).
+        layouts = [bundle.diffkit_tracks, *saved_layouts(bundle.track_points, result_dir, bundle.pixel_size_um,
+                                                         bundle.dt_s)]
         return (
             math.isclose(saved["exposure_s"], bundle.exposure_s)
             and math.isclose(saved["dt_s"], bundle.dt_s)
-            and saved.get("tracks_sha256") == tracks_fingerprint(bundle.diffkit_tracks)
+            and saved.get("tracks_sha256") in {tracks_fingerprint(table) for table in layouts}
         )
     except (OSError, TypeError, ValueError, KeyError):
         # Unreadable, or a bundle this run could not use: not current.
@@ -345,6 +350,7 @@ def analyze_bundle(
     summary, tables = analysis_outputs(
         analysis, fbm, spatial, ids, by_class, msd=settings.msd_window, result_id=result_dir.name,
         pixel_size_um=pixel_size_um, frame_shape_px=frame_shape_px(result_dir, manifest),
+        path_network=bundle_network(result_dir),
     )
     summary["tracks_summary_filters"] = filter_record(settings.min_track_length, settings.filters)
     if settings.region_classes:

@@ -68,7 +68,8 @@ import hashlib
 import os
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
-from typing import Callable, Optional
+from pathlib import Path
+from typing import Callable, Iterable, Optional
 
 import numpy as np
 import polars as pl
@@ -92,6 +93,7 @@ from diffusionkit.gridpost import analyze_tracks as dk_analyze_tracks
 from diffusionkit.gridpost import deconvolve as dk_deconvolve
 from diffusionkit.gridpost import lognormal as dk_lognormal
 
+from napari_gemscape2 import path1d
 from napari_gemscape2.pipeline import filter_mask
 
 # The credible-interval mass: `_low`/`_high` are its (1 - LEVEL)/2 and
@@ -124,6 +126,33 @@ def grid_record(options: GridPostOptions) -> dict:
 
 
 def tracks_to_diffusionkit_df(tracks_df: pl.DataFrame, pixel_size_um: float, dt_s: float) -> pl.DataFrame:
+    """diffusionkit's track table, in um and s. A table carrying the path columns of a 1D run
+    (`path1d.PATH_COLUMNS`) becomes a 1D one: `x_um` is the arc length along the path with its SD along the
+    tangent, and the second axis is uninformative (`y_um` constant, SD `path1d.UNINFORMATIVE_SD_UM`), so
+    every likelihood diffusionkit evaluates on it is the 1D likelihood (see `napari_gemscape2.path1d`). Its
+    offset across the path rides along as `n_um`/`sigma_n_um` when the tracks have it, for the MSD across
+    the path (`path1d.across_view`); nothing else reads those."""
+    if path1d.has_path_columns(tracks_df):
+        across = (
+            [
+                (pl.col("path_n_px").cast(pl.Float64) * pixel_size_um).alias("n_um"),
+                (pl.col("path_ne_px").cast(pl.Float64) * pixel_size_um).alias("sigma_n_um"),
+            ]
+            if path1d.has_across_columns(tracks_df)
+            else []
+        )
+        tracks = tracks_df.select(
+            pl.col("track_id").cast(pl.Int64),
+            pl.col("frame").cast(pl.Int64),
+            (pl.col("frame") * dt_s).alias("t_s"),
+            (pl.col("path_s_px").cast(pl.Float64) * pixel_size_um).alias("x_um"),
+            pl.lit(0.0).alias("y_um"),
+            (pl.col("path_se_px").cast(pl.Float64) * pixel_size_um).alias("sigma_x_um"),
+            pl.lit(path1d.UNINFORMATIVE_SD_UM).alias("sigma_y_um"),
+            *across,
+        ).sort(["track_id", "frame"])
+        track_lengths = tracks.group_by("track_id").agg(pl.len().alias("track_length"))
+        return tracks.join(track_lengths, on="track_id", how="left").sort(["track_id", "frame"])
     tracks = tracks_df.select(
         pl.col("track_id").cast(pl.Int64),
         pl.col("frame").cast(pl.Int64),
@@ -157,6 +186,58 @@ def tracks_fingerprint(tracks: pl.DataFrame) -> str:
     return digest.hexdigest()
 
 
+def saved_layouts(
+    track_points: pl.DataFrame, result_dir: Optional[str | Path], pixel_size_um: float, dt_s: float
+) -> list[pl.DataFrame]:
+    """`track_points`' `tracks_to_diffusionkit_df` table at the other arc-length offsets an analysis of a
+    region's bundle may have been fitted at, besides the ones it is read back at (`path1d.lay_out_tracks`):
+    those its `splines.h5` was written with (a bundle saved while its segments kept the movie-wide offsets),
+    and the movie-wide ones of the movie's own `splines.h5` (`results/<movie>/`, beside its mask) -- what
+    the session's tracks were laid out at when the movie's spline was traced again with the bundle open,
+    before `_project_session` kept to the bundle's regions. Every track sits on one segment, so its steps
+    along the path -- all a fit sees -- are the same in all of them, and each is as good a match. Empty for
+    a 2D table or a bundle read back at the only offsets it has."""
+    if result_dir is None or not path1d.has_path_columns(track_points):
+        return []
+    result_dir = Path(result_dir)
+    splines = result_dir / path1d.SPLINES_FILENAME
+    if not splines.exists():
+        return []
+    read_back = path1d.read_splines(splines)
+    own_ids = [seg.segment_id for seg in read_back.segments]
+
+    def offsets(network) -> tuple:
+        """The bundle's segments' offsets in `network`, by id."""
+        s0 = {seg.segment_id: float(seg.s0) for seg in network.segments}
+        return tuple(s0.get(i) for i in own_ids)
+
+    networks = [path1d.read_splines(splines, laid_out=False)]
+    movie_splines = result_dir.parent.parent / result_dir.name / path1d.SPLINES_FILENAME
+    if movie_splines.parent != result_dir and movie_splines.exists():
+        try:
+            networks.append(path1d.read_splines(movie_splines))
+        except Exception:  # an unreadable movie spline is no layout, not a reason to fail the check
+            pass
+    layouts, seen = [], {offsets(read_back)}
+    for network in networks:
+        if offsets(network) in seen:
+            continue
+        seen.add(offsets(network))
+        layouts.append(tracks_to_diffusionkit_df(path1d.lay_out_tracks(track_points, network), pixel_size_um, dt_s))
+    return layouts
+
+
+def fitted_tracks_match(tracks: pl.DataFrame, fit_ids: pl.Series, saved_sha: Optional[str],
+                        layouts: Iterable[pl.DataFrame] = ()) -> bool:
+    """Whether the tracks `fit_ids` of `tracks`, or of one of `layouts` (`saved_layouts`), are those a
+    saved analysis fingerprinted (`tracks_fingerprint`)."""
+    for table in (tracks, *layouts):
+        fitted = table.filter(pl.col("track_id").is_in(fit_ids.implode()))
+        if fitted["track_id"].n_unique() == fit_ids.n_unique() and tracks_fingerprint(fitted) == saved_sha:
+            return True
+    return False
+
+
 # --- the per-track table ------------------------------------------------
 
 # Per-vertex columns that are position, identity, or already per-track --
@@ -178,6 +259,11 @@ _QC_SKIP_COLUMNS = frozenset(
         # filled from its first link (`pipeline.track_features_df`); its
         # per-track summary is `min_link_p`.
         "link_p",
+        # A 1D run's path coordinates (`path1d.PATH_COLUMNS`): positions and
+        # their SD, not detection quality. The distance off the path is
+        # kept, a per-track min/mean/max to filter on; the segment is one
+        # per track, so it passes through as itself.
+        "path_s_px", "path_s_local_px", "path_se_px", "path_n_px", "path_ne_px",
     }
 )
 
@@ -241,9 +327,12 @@ def base_track_table(
 
     Position columns are pixel-space (`tracks_df_px`, the viewer's own
     coordinate system), not the physical-unit table."""
-    centroids = tracks_df_px.group_by("track_id").agg(
-        pl.col("y").mean().alias("y_px"), pl.col("x").mean().alias("x_px")
-    )
+    centroid_exprs = [pl.col("y").mean().alias("y_px"), pl.col("x").mean().alias("x_px")]
+    if path1d.has_path_columns(tracks_df_px):
+        # A 1D run's position along the path: what its spatial classes are
+        # neighbours along (`spatial.positions_um`).
+        centroid_exprs.append(pl.col("path_s_px").mean().alias("path_s_px"))
+    centroids = tracks_df_px.group_by("track_id").agg(centroid_exprs)
     lengths = diffkit_tracks.group_by("track_id").agg(pl.col("track_length").first())
     qc, per_point = qc_aggregate_table(tracks_df_px)
     qc_columns = [c for c in qc.columns if c != "track_id"]
@@ -391,6 +480,21 @@ def analyze_posteriors(
         .select(FIT_SCHEMA.keys())
         .cast(FIT_SCHEMA)
     )
+    if path1d.is_1d_table(tracks):
+        # diffusionkit's floor averages both axes' SDs; a 1D track's is its path axis's alone.
+        tau = acquisition.dt_s - acquisition.exposure_s / 3
+        floors = path1d.localization_floor_1d(tracks, tau)
+        fits = (
+            fits.join(floors, on="track_id", how="left")
+            .with_columns(
+                pl.when(pl.col("D_floor_um2_s").is_not_null())
+                .then(pl.col("floor_um2_s"))
+                .otherwise(None)
+                .alias("D_floor_um2_s")
+            )
+            .drop("floor_um2_s")
+            .select(FIT_SCHEMA.keys())
+        )
     return PosteriorAnalysis(
         fits=fits,
         acquisition=acquisition,
@@ -867,12 +971,15 @@ def msd_fits_blur_free(
     The MSD fits have no blur model, so diffusionkit excludes them when
     `exposure_s > 0`; the comparison therefore runs them with the exposure
     treated as 0, which is exactly the assumption that biases them, and is
-    labelled as such wherever it shows."""
-    return analyze_msd(tracks, Acquisition(dt_s=dt_s), window.options(min_frames), progress=progress).fits
+    labelled as such wherever it shows. A 1D table is fitted through `path1d.msd_view`, so D and alpha
+    are the 1D ones."""
+    return analyze_msd(
+        path1d.msd_view(tracks), Acquisition(dt_s=dt_s), window.options(min_frames), progress=progress
+    ).fits
 
 
 def msd_track_panel(
-    tracks: pl.DataFrame, dt_s: float, track_id: int, min_frames: int, window: MSDWindow
+    tracks: pl.DataFrame, dt_s: float, track_id: int, min_frames: int, window: MSDWindow, direction: str = "along"
 ) -> Optional[dict]:
     """One track's time-averaged MSD, as a panel `joint_plot.plot_track_msd`
     draws the way `plot_ensemble_msd` draws a group: the raw curve over the
@@ -885,8 +992,14 @@ def msd_track_panel(
     lags cannot pin an intercept, which is why D_msd does not use it. No
     error bars: a track's lags share their displacements, so its points are
     not independent and no per-point SD means what it would on an ensemble.
-    None if the track is absent or too short."""
-    track = tracks.filter(pl.col("track_id") == track_id).sort("frame")
+    None if the track is absent or too short.
+
+    For a 1D track (`path1d.msd_view`) the curve is shown as the MSD along the path, half of what
+    diffusionkit sums over the two copies it is fitted on, and the panel's `dims` (1) tells the plot to
+    draw MSD = 2 D tau; the fitted numbers are the 1D ones either way. `direction` names which way a 1D
+    table's coordinate runs: "along" the path, or "across" it (`path1d.across_view`)."""
+    dims = 1 if path1d.is_1d_table(tracks) else 2
+    track = path1d.msd_view(tracks.filter(pl.col("track_id") == track_id).sort("frame"))
     options = window.options(min_frames)
     if track.height < options.min_frames:
         return None
@@ -894,11 +1007,15 @@ def msd_track_panel(
     n_d, n_alpha = fit_windows(track.height, options)
     brownian = fit_brownian_msd(curve.head(n_d))
     power = fit_loglog_msd(curve.head(n_alpha))
-    linear = fit_linear_msd(curve.head(n_d)).parameters
-    # The SDs' offset is 4 sigma^2 for an isotropic 2-D error.
+    linear = dict(fit_linear_msd(curve.head(n_d)).parameters)
+    scale = dims / 2  # the copies' sum back to the 1D MSD
+    if linear.get("offset_um2") is not None:
+        linear["offset_um2"] *= scale
+    # The SDs' offset is 2 sigma^2 per axis: 4 sigma^2 for an isotropic 2-D error.
     offset_sds = float(np.mean(curve.localization_offset_um2[:n_d]))
     return {
-        "name": f"track {track_id}",
+        "name": f"track {track_id}" + (f" ({direction} the path)" if dims == 1 else ""),
+        "dims": dims,
         "n_frames": track.height,
         "unit": "pairs",
         "n_points": n_d,
@@ -906,10 +1023,10 @@ def msd_track_panel(
         "offset": "provided",
         "level": LEVEL,
         "tau_s": np.asarray(curve.tau_s, float),
-        "msd_um2": np.asarray(curve.msd_um2, float),
+        "msd_um2": np.asarray(curve.msd_um2, float) * scale,
         "se_um2": np.full(len(curve.lag), np.nan),
         "n_units": np.asarray(curve.n_pairs),
-        "offset_um2": np.asarray(curve.localization_offset_um2, float),
+        "offset_um2": np.asarray(curve.localization_offset_um2, float) * scale,
         "linear": {"model": "brownian", "status": brownian.status, "message": brownian.message, **brownian.parameters},
         "power_law": {"model": "power_law", "status": power.status, "message": power.message, **power.parameters},
         "intercept_check": {
@@ -982,11 +1099,45 @@ def group_experiments(tracks: pl.DataFrame, dt_s: float, groups: dict[str, Optio
     sampled after the group, for `ensemble_msd_blur_free`. Empty groups
     are left out."""
     out = []
+    tracks = path1d.msd_view(tracks)  # 1D: both axes the path coordinate, so the fits are the 1D ones
     for name, ids in groups.items():
         rows = tracks if ids is None else tracks.filter(pl.col("track_id").is_in(list(ids)))
         if rows.height:
             out.append(Experiment(str(name), rows, Acquisition(dt_s=dt_s), str(name)))
     return out
+
+
+def along_across_ensembles(
+    tracks: pl.DataFrame, dt_s: float, groups: dict[str, Optional[set]], min_frames: int, max_lag: int,
+    n_boot: int = ENSEMBLE_MSD_BOOT,
+) -> Optional[tuple[EnsembleMSD, EnsembleMSD]]:
+    """The ensemble MSD of a 1D table's tracks along the path and across it (`path1d.across_view`), each
+    group as `ensemble_msd_blur_free` averages it; `ensemble_msd_panels(..., dims=1)` reads either. None
+    when the table is not 1D, carries no offset across the path, or no group has tracks."""
+    across = path1d.across_view(tracks)
+    if across is None:
+        return None
+    along_experiments = group_experiments(tracks, dt_s, groups)
+    if not along_experiments:
+        return None
+    return (
+        ensemble_msd_blur_free(along_experiments, min_frames, max_lag, n_boot),
+        ensemble_msd_blur_free(group_experiments(across, dt_s, groups), min_frames, max_lag, n_boot),
+    )
+
+
+def along_across_track_panels(
+    tracks: pl.DataFrame, dt_s: float, track_id: int, min_frames: int, window: MSDWindow
+) -> Optional[tuple[dict, dict]]:
+    """One track's MSD along the path and across it, as `msd_track_panel` makes each; None when the table
+    has no offset across the path or the track is too short."""
+    across = path1d.across_view(tracks)
+    if across is None:
+        return None
+    along = msd_track_panel(tracks, dt_s, track_id, min_frames, window)
+    if along is None:
+        return None
+    return along, msd_track_panel(across, dt_s, track_id, min_frames, window, direction="across")
 
 
 def ensemble_msd_fits(
@@ -1025,7 +1176,8 @@ def ensemble_msd_fits(
 
 
 def ensemble_msd_panels(
-    ens: EnsembleMSD, n_points: int, offset: str, level: float = LEVEL, alpha_points: Optional[int] = None
+    ens: EnsembleMSD, n_points: int, offset: str, level: float = LEVEL, alpha_points: Optional[int] = None,
+    dims: int = 2,
 ) -> list[dict]:
     """What `joint_plot.plot_ensemble_msd` draws, one dict per group: the
     averaged curve (`tau_s`, `msd_um2`, its SEM over tracks `se_um2` --
@@ -1033,30 +1185,36 @@ def ensemble_msd_panels(
     reaching each lag), the offset the fits took off
     (`offset_um2`, per lag), and `ensemble_msd_fits`' rows (`linear` over
     the first `n_points` lags, `power_law` over the first `alpha_points`)
-    with their `level` intervals."""
+    with their `level` intervals. `dims` 1: `ens` was made from 1D tracks (`group_experiments` fits them
+    as two copies of the path coordinate), and its curves are halved to the MSD along the path, the
+    plot then drawing MSD = 2 D tau; the fitted numbers are the 1D ones either way."""
     alpha_points = n_points if alpha_points is None else alpha_points
     fits = ensemble_msd_fits(ens, n_points, offset, level, alpha_points)
+    scale = dims / 2
     panels = []
     for name, curve in ens.means.items():
         rows = {r["model"]: r for r in fits.filter(pl.col("group") == name).iter_rows(named=True)}
-        linear = rows.get("linear") or rows.get("brownian") or {}
+        linear = dict(rows.get("linear") or rows.get("brownian") or {})
+        if linear.get("offset_um2") is not None:
+            linear["offset_um2"] *= scale
         if offset == "fit":
             # The power law is fitted net of the intercept, clipped at 0.
             b = linear.get("offset_um2")
             offsets = np.full(len(curve.lag), max(b, 0.0) if b is not None else 0.0)
         else:
-            offsets = np.asarray(curve.localization_offset_um2, float)
+            offsets = np.asarray(curve.localization_offset_um2, float) * scale
         table = ens.curves.filter(pl.col("group") == name).sort("lag")
         panels.append({
             "name": name,
+            "dims": dims,
             "n_tracks": ens.n_units[name],
             "n_points": n_points,
             "alpha_points": alpha_points,
             "offset": offset,
             "level": level,
             "tau_s": np.asarray(curve.tau_s, float),
-            "msd_um2": np.asarray(curve.msd_um2, float),
-            "se_um2": table["msd_se_um2"].fill_null(np.nan).to_numpy(),
+            "msd_um2": np.asarray(curve.msd_um2, float) * scale,
+            "se_um2": table["msd_se_um2"].fill_null(np.nan).to_numpy() * scale,
             "n_units": table["n_units"].to_numpy(),
             "offset_um2": offsets,
             "linear": linear,
@@ -1099,6 +1257,8 @@ def tracks_summary_table(
     rule or another without a re-run."""
     means = {c[: -len("_mean")] for c in base.columns if c.endswith("_mean")}
     drop = [c for c in base.columns if c.endswith(_QC_EXTREME_SUFFIXES) and c[: -len("_min")] in means]
+    if "path_s_px" in base.columns:
+        base = base.with_columns((pl.col("path_s_px") * pixel_size_um).alias("path_s_um"))
     table = base.drop(drop).with_columns(
         (pl.col("x_px") * pixel_size_um).alias("x_um"),
         (pl.col("y_px") * pixel_size_um).alias("y_um"),
@@ -1117,7 +1277,7 @@ def tracks_summary_table(
         c
         for c in (
             "result_id", "track_id", "region_class", "passes_filters", "track_length",
-            "duration_s", "mean_step_um", "x_um", "y_um", "x_px", "y_px",
+            "duration_s", "mean_step_um", "x_um", "y_um", "x_px", "y_px", "path_segment", "path_s_um",
         )
         if c in table.columns
     ]
@@ -1294,12 +1454,14 @@ def restore_analysis(
     summary: dict,
     tracks_summary: pl.DataFrame,
     loglik_D: pl.DataFrame,
+    layouts: Iterable[pl.DataFrame] = (),
 ) -> SavedAnalysis:
     """Rebuild the saved analysis (`results.load_diffusion_results`'s
     tables) over `tracks`, the `tracks_to_diffusionkit_df` table loaded
     now. Raises `StaleAnalysisError` unless the tracks it was fitted on
     are, vertex for vertex, among `tracks` (`tracks_fingerprint`): a
-    track's posterior is only its own if its track_id still names it."""
+    track's posterior is only its own if its track_id still names it.
+    `layouts`: the same tracks at other arc-length offsets (`saved_layouts`), as good a match."""
     saved_sha = summary.get("tracks_sha256")
     if not saved_sha:
         raise StaleAnalysisError("saved without a fingerprint of its tracks")
@@ -1310,8 +1472,7 @@ def restore_analysis(
     # "restrict fits to filtered tracks" run.
     ran = tracks_summary.filter(pl.col("posterior_status").is_not_null())
     fit_ids = ran["track_id"].cast(pl.Int64)
-    fitted_tracks = tracks.filter(pl.col("track_id").is_in(fit_ids.implode()))
-    if fitted_tracks["track_id"].n_unique() != fit_ids.n_unique() or tracks_fingerprint(fitted_tracks) != saved_sha:
+    if not fitted_tracks_match(tracks, fit_ids, saved_sha, layouts):
         raise StaleAnalysisError("its tracks differ from the ones loaded (re-tracked or rescaled since)")
 
     options = _saved_options(summary)

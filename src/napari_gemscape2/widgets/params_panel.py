@@ -141,6 +141,7 @@ from napari_gemscape2.pipeline import (
     SWITCH_COST,
     TRACK_METRIC_COLUMNS,
     FilterSpec,
+    detect_track_params_from_manifest,
 )
 from napari_gemscape2.widgets.feature_filters import FeatureFilterPanel
 from napari_gemscape2.widgets.regions_panel import RegionsPanel
@@ -1470,6 +1471,70 @@ class PipelineParamsWidget(QWidget):
         ranges belong to a table that is no longer loaded."""
         self._detect.filters.set_filters(None)
         self._tracking.filters.set_filters(None)
+
+    def set_run_settings(self, manifest: dict) -> list[str]:
+        """Put the detect and track settings a saved bundle was made with back on the Detect and Track tabs
+        (`pipeline.detect_track_params_from_manifest`), so a reopened movie shows -- and a re-run uses -- what
+        made it, not whatever the last movie left there. A setting the manifest doesn't record (an older
+        bundle) is left as it is. A gain estimated from the movie at the run goes back to "auto", as it was
+        set; a search radius read from the movie, likewise. Call `set_stack_shape` first: the frame range is
+        bounded by it. Returns the names of the settings put back. The filters are `set_point_filters` /
+        `set_track_filters`'."""
+        params = manifest.get("params", {}) or {}
+        try:
+            saved = detect_track_params_from_manifest(manifest)
+        except ValueError:  # a detector this version doesn't know: leave the tabs as they are
+            return []
+        detect, track = self._detect, self._tracking
+        restored = []
+        if "sigma" in saved:
+            detect.sigma.setValue(float(saved["sigma"]))
+            restored.append("sigma")
+        index = detect.detector.findData(saved.get("detector"))
+        if index >= 0:
+            detect.detector.setCurrentIndex(index)
+            restored.append("detector")
+        camera = saved.get("camera_kwargs") or {}
+        if camera.get("offset") is not None:
+            detect.offset.setValue(float(camera["offset"]))
+            restored.append("offset")
+        if "gain" in camera:
+            estimated = params.get("gain_source") == "estimated" or camera["gain"] is None
+            detect.gain.setValue(0.0 if estimated else float(camera["gain"]))
+            restored.append("gain")
+        kwargs = saved.get("detect_kwargs") or {}
+        if kwargs.get("p_real") is not None:
+            detect.p_real.setValue(float(kwargs["p_real"]))
+            restored.append("P(real)")
+        if kwargs.get("width") is not None:
+            lo, hi = kwargs["width"]
+            detect.width_lo.setValue(float(lo))
+            detect.width_hi.setValue(float(hi))
+            restored.append("width")
+        if kwargs.get("motion_blur") is not None:
+            detect.motion_blur.setChecked(bool(kwargs["motion_blur"]))
+        frame_range = params.get("frame_range")
+        if frame_range:
+            # The whole movie was "0 to last"; a window, as it was.
+            whole = int(frame_range[0]) == 0 and int(frame_range[1]) >= detect.frame_end.maximum()
+            detect.frame_start.setValue(0 if whole else int(frame_range[0]))
+            detect.frame_end.setValue(0 if whole else int(frame_range[1]))
+            restored.append("frames")
+        if saved.get("min_track_length") is not None:
+            track.min_track_length.setValue(int(saved["min_track_length"]))
+            restored.append("min points")
+        if params.get("search_radius_source") is not None:
+            track.search_radius.setValue(float(saved.get("search_radius") or 0.0))
+            restored.append("search radius")
+        if saved.get("switch_cost") is not None:
+            track.switch_cost.setValue(float(saved["switch_cost"]))
+            restored.append("switch cost")
+        if saved.get("exclude_flags") is not None:
+            flags = int(saved["exclude_flags"])
+            for flag, box in track._flag_boxes.items():
+                box.setChecked(bool(flags & int(flag)))
+            restored.append("excluded flags")
+        return restored
 
     def set_stack_shape(self, shape: Optional[tuple[int, int, int]]) -> None:
         """The current image's `(T, H, W)`, or None between images: `T`

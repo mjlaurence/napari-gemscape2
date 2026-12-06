@@ -21,6 +21,7 @@ calibration to convert by.
 from __future__ import annotations
 
 import warnings
+import weakref
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
@@ -429,16 +430,62 @@ def region_classes(regions: Regions | None) -> dict[int, str]:
 
 REGIONS_LAYER_NAME = "regions"
 
+# Region colours, label 1 first and cycling after the last: no red or orange, since a 1D run's path image is
+# shown red under the regions (napari's own first label colour is a dark red).
+REGION_COLORS = (
+    (0.20, 0.85, 0.30),  # green
+    (0.25, 0.50, 1.00),  # blue
+    (1.00, 0.90, 0.20),  # yellow
+    (0.20, 0.90, 0.90),  # cyan
+    (0.65, 0.45, 1.00),  # violet
+    (0.60, 1.00, 0.30),  # lime
+)
+
+
+# --- which region's results are on screen -----------------------------------
+
+# A movie analyzed within regions has one results bundle per region (`results/<region>/<movie>/`), and the
+# experiment list shows one at a time. It registers itself here per viewer so the diffusion widget, which
+# reads whatever Tracks layer is up, can list those bundles and ask for another region's -- the two widgets
+# are separate docks, usually tabbed over each other, so the experiment list's own picker is out of sight
+# while the analysis is.
+_REGION_BUNDLE_PROVIDERS: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
+
+
+def set_region_bundle_provider(viewer, provider) -> None:
+    """Register `provider` for `viewer`: an object with `region_bundles()` -> `[(name, folder)]`, the movie
+    on screen's saved bundles; `show_region_bundle(folder)` -> bool, which puts one on screen (False when
+    it did not); and a `region_bundles_changed` signal."""
+    _REGION_BUNDLE_PROVIDERS[viewer] = provider
+
+
+def region_bundle_provider(viewer):
+    """The provider registered for `viewer`, or None."""
+    try:
+        return _REGION_BUNDLE_PROVIDERS.get(viewer)
+    except TypeError:  # not weak-referenceable
+        return None
+
+
+def regions_colormap():
+    """The regions layers' label colormap: `REGION_COLORS` in turn, the background transparent."""
+    from napari.utils.colormaps import CyclicLabelColormap
+
+    colors = np.vstack([[0.0, 0.0, 0.0, 0.0], np.column_stack([np.array(REGION_COLORS), np.ones(len(REGION_COLORS))])])
+    return CyclicLabelColormap(colors=colors, name="regions")
+
 
 def add_regions_layer(viewer, labels: np.ndarray, regions: Regions | None = None, name: str = REGIONS_LAYER_NAME):
     """A 2D Labels layer holding a regions image (see
     `napari_gemscape2.regions`), its `Regions` table kept on the layer's
     metadata where `widgets.regions_panel` reads it. 2D, fewer dims than
-    the image stack, so it shows on every frame."""
+    the image stack, so it shows on every frame. Coloured green, blue,
+    yellow... (`REGION_COLORS`), never red."""
     return viewer.add_labels(
         np.asarray(labels, dtype=LABELS_DTYPE),
         name=name,
         opacity=0.3,
+        colormap=regions_colormap(),
         metadata={"regions": regions if regions is not None else Regions()},
     )
 

@@ -522,10 +522,18 @@ def test_a_movie_run_within_regions_is_saved_to_each_regions_folder(qtbot, tmp_p
     assert widget._session.points_df["region_class"].unique().to_list() == ["cell body"]
     assert widget.viewer.layers["tracks"].metadata["result_dir"] == str(cell.resolve())
     assert widget._session_bundle_dir() == cell and widget._current_bundle(item) == cell
+    # Opening a saved bundle puts the settings it was made with back on the Detect and Track tabs.
+    panel = widget.params_panel
+    panel._detect.sigma.setValue(2.9)
+    panel._tracking.min_track_length.setValue(9)
+    panel._tracking.search_radius.setValue(33.0)
     widget._on_bundle_picked(1)
     qtbot.waitUntil(lambda: widget._shown_bundle == axon and widget._session is not None, timeout=20000)
     assert widget.viewer.layers["tracks"].metadata["result_dir"] == str(axon.resolve())
     assert picker.currentIndex() == 1
+    assert panel.get_sigma() == pytest.approx(PARAMS.sigma)
+    assert panel.get_min_track_length() == PARAMS.min_track_length
+    assert panel.get_search_radius() == pytest.approx(PARAMS.search_radius)
 
     # Saving that bundle again writes it alone.
     untouched = (cell / "manifest.json").stat().st_mtime_ns
@@ -534,16 +542,22 @@ def test_a_movie_run_within_regions_is_saved_to_each_regions_folder(qtbot, tmp_p
     assert widget._shown_bundle == axon and not (own / "manifest.json").exists()
     assert load_result(axon)[2]["params"]["region_classes"] == ["axon"]
 
-    # It is the template of a batch from this movie: within its region, and never run over itself.
+    # It is the template of a batch from this movie, within its region. Its own movie is listed, up to date.
     entries = [(other.entry.image_path, other.entry.result_dir, False) for other in widget.list_view.items()]
     dialog = BatchDialog(widget._current_bundle(item), results, entries)
     qtbot.addWidget(dialog)
-    assert set(_rows(dialog)) == {"second", "single", "whole"}
+    assert set(_rows(dialog)) == {"first", "second", "single", "whole"}
+    assert "template" in _rows(dialog)["first"].text() and "up to date" in _rows(dialog)["first"].text()
     dialog._check_all(True)
     (job,) = dialog.jobs()
     assert (job.image_path, job.region) == (rows["second"].entry.image_path, "axon")
     assert job.result_dir == results / "axon" / rows["second"].entry.result_dir.name
     assert job.mask_dir == rows["second"].entry.result_dir
+    # "Redo all": both steps, up to date or not, the template's own bundle too.
+    dialog.redo_all()
+    plan = dialog.plan()
+    assert plan.detect_track and plan.diffusion is dialog.diffusion_check.isEnabled() and not plan.skip_current
+    assert {(j.image_path.name.split(".")[0], j.region) for j in plan.jobs} == {("first", "axon"), ("second", "axon")}
 
     # One region painted: the session is that region's bundle from the start, and stays up when saved.
     one = rows["single"]
@@ -648,3 +662,69 @@ def test_a_region_named_before_it_is_painted_keeps_its_name(qtbot, tmp_path):
     # ...but the name given to the row is the one saved, and the one the row shows.
     assert load_mask(item.entry.result_dir)[1].class_names() == ["cell body"]
     assert panel.table.cellWidget(0, 2).currentText() == "cell body"
+
+
+@needs_qt
+def test_the_diffusion_widget_analyzes_one_region_at_a_time_and_says_which(qtbot, tmp_path, monkeypatch):
+    from napari.components import ViewerModel
+    from qtpy.QtWidgets import QMessageBox
+
+    from napari_gemscape2.widgets.diffusion_panel import DiffusionAnalysisWidget
+    from napari_gemscape2.widgets.experiment_list import ExperimentListWidget
+
+    results = tmp_path / "results"
+    _movie(tmp_path / "first.ome.tif", 0)
+    viewer = ViewerModel()
+    widget = ExperimentListWidget(viewer)
+    qtbot.addWidget(widget)
+    widget.list_view.load_folder(tmp_path)
+    (item,) = widget.list_view.items()
+    session = _session(widget, item, qtbot, _two_halves())
+    diffusion = DiffusionAnalysisWidget(viewer)
+    qtbot.addWidget(diffusion)
+    qtbot.waitUntil(lambda: diffusion.has_tracks, timeout=10000)
+    row = diffusion._region_row
+
+    def entries():
+        return [row.combo.itemText(i) for i in range(row.combo.count())]
+
+    # A session not saved yet holds both regions: compared, or one at a time.
+    assert not row.isHidden()
+    assert entries() == ["all 2 regions, compared", "axon", "cell body"]
+    assert "not saved yet" in row.note.text()
+    every = diffusion.diffkit_tracks_for_fit()["track_id"].n_unique()
+    assert set(diffusion.plot_groups(None)) == {"axon", "cell body"}
+    row.combo.setCurrentIndex(1)
+    row.combo.activated.emit(1)
+    assert diffusion.selected_region_class() == "axon"
+    axon_ids = set(session.tracks_df.filter(pl.col("region_class") == "axon")["track_id"].to_list())
+    # Fits run on that region alone, with "restrict to filtered" off.
+    assert not diffusion._restrict_checkbox.isChecked()
+    assert set(diffusion.diffkit_tracks_for_fit()["track_id"].unique().to_list()) == axon_ids
+    assert len(axon_ids) < every
+    assert set(diffusion.plot_groups(diffusion.combined_filtered_track_ids())) == {"axon"}
+    assert diffusion.analyzed_region_names() == ["axon"]
+    assert f"{len(axon_ids)} of {every} tracks" in row.note.text()
+
+    # Saved: one bundle per region, the first on screen, named in full; the other region is a pick away.
+    assert widget._save_result()
+    cell, axon = results / "cell body" / item.entry.result_dir.name, results / "axon" / item.entry.result_dir.name
+    qtbot.waitUntil(lambda: diffusion.result_dir is not None and diffusion.result_dir.parent.name == "cell body",
+                    timeout=20000)
+    assert entries() == ["cell body", "axon — its saved results"] and row.combo.currentIndex() == 0
+    assert diffusion.selected_region_class() is None
+    assert "cell body/" in diffusion._source_label.text() and "saved in cell body/" in row.note.text()
+    assert list(diffusion.plot_groups(None)) == ["cell body"]
+
+    # An analysis not saved is not dropped without asking.
+    diffusion._analysis_unsaved = True
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.No)
+    row.combo.activated.emit(1)
+    assert widget._shown_bundle == cell and row.combo.currentIndex() == 0
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.Yes)
+    row.combo.activated.emit(1)
+    qtbot.waitUntil(lambda: diffusion.result_dir is not None and diffusion.result_dir.parent.name == "axon",
+                    timeout=20000)
+    assert widget._shown_bundle == axon and widget.bundle_picker.currentIndex() == 1
+    assert entries() == ["axon", "cell body — its saved results"]
+    assert set(diffusion._diffkit_tracks["track_id"].unique().to_list()) and not diffusion.analysis_unsaved

@@ -6,6 +6,8 @@ A results bundle is a directory:
     <result_dir>/manifest.json
     <result_dir>/labels.tif     (optional -- only if regions were used)
     <result_dir>/regions.json   (alongside labels.tif)
+    <result_dir>/tracks_1d.parquet  (a 1D run: the tracks projected onto the path)
+    <result_dir>/splines.h5, splines.png, kymographs/, kymographs.csv  (a 1D run, see `path1d`)
 
 and, once a mask has been painted for the movie (`save_mask`):
     <result_dir>/mask.json      the movie's mask: its regions table
@@ -75,10 +77,12 @@ from __future__ import annotations
 
 import importlib.metadata
 import json
+import os
 import subprocess
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Iterator, Optional
 
 import numpy as np
 import polars as pl
@@ -88,6 +92,8 @@ from napari_gemscape2.regions import LABELS_DTYPE, Regions, keep_classes
 
 POINTS_FILENAME = "points.parquet"
 TRACKS_FILENAME = "tracks.parquet"
+# A 1D run's tracks projected onto its path (`path1d.tracks_1d_table`), beside the raw 2D ones.
+TRACKS_1D_FILENAME = "tracks_1d.parquet"
 MANIFEST_FILENAME = "manifest.json"
 LABELS_FILENAME = "labels.tif"
 REGIONS_FILENAME = "regions.json"
@@ -123,6 +129,48 @@ _STALE_DIFFUSION_FILES = (
     "diffusion_fits.parquet", "tracks_summary.parquet", "posterior_alpha.parquet", "posterior_D.parquet",
     "distributions_D_by_length.csv",
 )
+
+# Every file of a bundle is written whole or not at all: to a temporary name beside it first, then renamed over
+# it (`atomic_path`), so a crash, a full disk or a drive pulled out mid-save leaves the old file as it was rather
+# than a truncated one. A temporary file found later is a save that never finished (`bundle_check`).
+PARTIAL_MARK = ".partial"
+
+
+@contextmanager
+def atomic_path(path: str | Path) -> Iterator[Path]:
+    """A temporary path to write `path`'s new contents to: renamed over `path` when the block ends, removed
+    instead when it raises. Hidden (a leading dot) and with `path`'s own extension, which some writers go by."""
+    path = Path(path)
+    tmp = path.with_name(f".{path.stem}{PARTIAL_MARK}{path.suffix}")
+    try:
+        yield tmp
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def write_text(path: str | Path, text: str) -> None:
+    with atomic_path(path) as tmp:
+        tmp.write_text(text, encoding="utf-8")
+
+
+def write_json(path: str | Path, obj) -> None:
+    write_text(path, json.dumps(obj, indent=2))
+
+
+def write_parquet(table: pl.DataFrame, path: str | Path) -> None:
+    with atomic_path(path) as tmp:
+        table.write_parquet(tmp)
+
+
+def write_csv(table: pl.DataFrame, path: str | Path) -> None:
+    with atomic_path(path) as tmp:
+        table.write_csv(tmp)
+
+
+def write_tif(path: str | Path, image: np.ndarray, **kwargs) -> None:
+    with atomic_path(path) as tmp:
+        tifffile.imwrite(tmp, image, **kwargs)
 
 
 def git_sha(repo_path: str | Path) -> str | None:
@@ -206,13 +254,30 @@ def write_result(
     regions: Regions | None = None,
 ) -> None:
     """`labels`/`regions`, if given, are written to `labels.tif` and
-    `regions.json` (see `_write_regions`)."""
+    `regions.json` (see `_write_regions`).
+
+    Tracks projected onto a path (a 1D run: `path1d.PATH_COLUMNS` on
+    `tracks_df`) are written twice over: the raw 2D tracks, without the
+    path columns, to `tracks.parquet` as always, and the projection to
+    `tracks_1d.parquet` (`path1d.tracks_1d_table`); `load_result` joins
+    them back. A table without path columns removes a stale
+    `tracks_1d.parquet`."""
+    from napari_gemscape2.path1d import PATH_COLUMNS, has_path_columns, tracks_1d_table
+
     result_dir = Path(result_dir)
     result_dir.mkdir(parents=True, exist_ok=True)
-    points_df.write_parquet(result_dir / POINTS_FILENAME)
-    tracks_df.write_parquet(result_dir / TRACKS_FILENAME)
-    (result_dir / MANIFEST_FILENAME).write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    write_parquet(points_df, result_dir / POINTS_FILENAME)
+    tracks_1d_path = result_dir / TRACKS_1D_FILENAME
+    if has_path_columns(tracks_df):
+        pixel_size_um = (manifest.get("params") or {}).get("pixel_size_um")
+        write_parquet(tracks_1d_table(tracks_df, pixel_size_um), tracks_1d_path)
+        tracks_df = tracks_df.drop([c for c in PATH_COLUMNS if c in tracks_df.columns])
+    else:
+        tracks_1d_path.unlink(missing_ok=True)
+    write_parquet(tracks_df, result_dir / TRACKS_FILENAME)
     _write_regions(result_dir, labels, regions)
+    # Last: a bundle whose manifest is older than its tables is one whose save was cut short.
+    write_json(result_dir / MANIFEST_FILENAME, manifest)
 
 
 def write_detection_result(
@@ -232,10 +297,11 @@ def write_detection_result(
     button) to get a bundle with tracks in it again."""
     result_dir = Path(result_dir)
     result_dir.mkdir(parents=True, exist_ok=True)
-    points_df.write_parquet(result_dir / POINTS_FILENAME)
-    (result_dir / MANIFEST_FILENAME).write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    write_parquet(points_df, result_dir / POINTS_FILENAME)
     _write_regions(result_dir, labels, regions)
     (result_dir / TRACKS_FILENAME).unlink(missing_ok=True)
+    (result_dir / TRACKS_1D_FILENAME).unlink(missing_ok=True)
+    write_json(result_dir / MANIFEST_FILENAME, manifest)
 
 
 def has_regions(result_dir: str | Path) -> bool:
@@ -266,8 +332,8 @@ def save_mask(result_dir: str | Path, labels: np.ndarray | None, regions: Region
         tif_path.unlink(missing_ok=True)
         regions = Regions()
     else:
-        tifffile.imwrite(tif_path, np.asarray(labels, dtype=LABELS_DTYPE), compression="zlib")
-    (result_dir / MASK_REGIONS_FILENAME).write_text(json.dumps(regions.to_json(), indent=2), encoding="utf-8")
+        write_tif(tif_path, np.asarray(labels, dtype=LABELS_DTYPE), compression="zlib")
+    write_json(result_dir / MASK_REGIONS_FILENAME, regions.to_json())
 
 
 def load_mask(result_dir: str | Path) -> tuple[np.ndarray | None, Regions | None]:
@@ -344,8 +410,8 @@ def _write_regions(result_dir: Path, labels: np.ndarray | None, regions: Regions
     labels_path = result_dir / LABELS_FILENAME
     regions_path = result_dir / REGIONS_FILENAME
     if labels is not None and regions is not None:
-        tifffile.imwrite(labels_path, np.asarray(labels, dtype=LABELS_DTYPE), compression="zlib")
-        regions_path.write_text(json.dumps(regions.to_json(), indent=2), encoding="utf-8")
+        write_tif(labels_path, np.asarray(labels, dtype=LABELS_DTYPE), compression="zlib")
+        write_json(regions_path, regions.to_json())
     else:
         labels_path.unlink(missing_ok=True)
         regions_path.unlink(missing_ok=True)
@@ -362,6 +428,28 @@ def load_result(
     points_df = pl.read_parquet(result_dir / POINTS_FILENAME)
     tracks_path = result_dir / TRACKS_FILENAME
     tracks_df = pl.read_parquet(tracks_path) if tracks_path.exists() else pl.DataFrame()
+    tracks_1d_path = result_dir / TRACKS_1D_FILENAME
+    if tracks_df.height and tracks_1d_path.exists():
+        # A 1D run's projection, back on the tracks it was made from.
+        from napari_gemscape2.path1d import PATH_COLUMNS
+
+        path = pl.read_parquet(tracks_1d_path)
+        # Bundles saved before the across-path columns have the rest only.
+        path = path.select("track_id", "frame", *(c for c in PATH_COLUMNS if c in path.columns))
+        tracks_df = tracks_df.join(
+            path.with_columns(
+                pl.col("track_id").cast(tracks_df.schema["track_id"]), pl.col("frame").cast(tracks_df.schema["frame"])
+            ),
+            on=["track_id", "frame"],
+            how="left",
+            maintain_order="left",
+        )
+    if tracks_df.height and (result_dir / "splines.h5").exists():  # path1d.SPLINES_FILENAME
+        # At the offsets its network is read back with (`path1d.lay_out_tracks`).
+        from napari_gemscape2 import path1d
+
+        if path1d.has_path_columns(tracks_df):
+            tracks_df = path1d.lay_out_tracks(tracks_df, path1d.bundle_network(result_dir))
     manifest = json.loads((result_dir / MANIFEST_FILENAME).read_text(encoding="utf-8"))
     labels, regions = load_regions(result_dir)
     return points_df, tracks_df, manifest, labels, regions
@@ -388,14 +476,13 @@ def write_diffusion_results(
     per-track table of a later one that wrote none."""
     result_dir = Path(result_dir)
     result_dir.mkdir(parents=True, exist_ok=True)
-    tracks_summary.write_csv(result_dir / TRACKS_SUMMARY_FILENAME)
-    (result_dir / DIFFUSION_SUMMARY_FILENAME).write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    write_csv(tracks_summary, result_dir / TRACKS_SUMMARY_FILENAME)
     for table, filename in ((loglik_D, LOGLIK_D_FILENAME), (loglik_alpha_D, LOGLIK_ALPHA_D_FILENAME),
                             (profile_alpha, PROFILE_ALPHA_FILENAME), (spatial_classes, SPATIAL_CLASSES_FILENAME)):
         if table is None:
             (result_dir / filename).unlink(missing_ok=True)
         else:
-            table.write_parquet(result_dir / filename)
+            write_parquet(table, result_dir / filename)
     for table, filename in (
         (populations, POPULATIONS_FILENAME),
         (distributions_D, DISTRIBUTIONS_D_FILENAME),
@@ -404,15 +491,17 @@ def write_diffusion_results(
         if table is None:
             (result_dir / filename).unlink(missing_ok=True)
         else:
-            table.write_csv(result_dir / filename)
+            write_csv(table, result_dir / filename)
     for image, filename in zip(spatial_class_map or (None, None),
                                (SPATIAL_CLASS_MAP_FILENAME, SPATIAL_CLASS_PROBABILITY_FILENAME)):
         if image is None:
             (result_dir / filename).unlink(missing_ok=True)
         else:
-            tifffile.imwrite(result_dir / filename, image, compression="zlib")
+            write_tif(result_dir / filename, image, compression="zlib")
     for filename in _STALE_DIFFUSION_FILES:
         (result_dir / filename).unlink(missing_ok=True)
+    # Last, as the manifest is: the summary is what says an analysis is saved here at all.
+    write_json(result_dir / DIFFUSION_SUMMARY_FILENAME, summary)
 
 
 POOLED_DISTRIBUTIONS_FILENAME = "pooled_distributions_D.csv"
@@ -439,10 +528,10 @@ def write_pooled_results(
     so the directory is always one pooling."""
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    (out_dir / POOLED_SUMMARY_FILENAME).write_text(json.dumps(summary, indent=2), encoding="utf-8")
-    distributions_D.write_csv(out_dir / POOLED_DISTRIBUTIONS_FILENAME)
-    populations_D.write_csv(out_dir / POOLED_POPULATIONS_FILENAME)
-    lognormal_draws_D.write_csv(out_dir / POOLED_DRAWS_FILENAME)
+    write_json(out_dir / POOLED_SUMMARY_FILENAME, summary)
+    write_csv(distributions_D, out_dir / POOLED_DISTRIBUTIONS_FILENAME)
+    write_csv(populations_D, out_dir / POOLED_POPULATIONS_FILENAME)
+    write_csv(lognormal_draws_D, out_dir / POOLED_DRAWS_FILENAME)
     for filename in _STALE_POOLED_FILES:
         (out_dir / filename).unlink(missing_ok=True)
     for table, filename in (
@@ -452,7 +541,7 @@ def write_pooled_results(
         if table is None:
             (out_dir / filename).unlink(missing_ok=True)
         else:
-            table.write_csv(out_dir / filename)
+            write_csv(table, out_dir / filename)
 
 
 def load_diffusion_summary(result_dir: str | Path) -> Optional[dict]:
