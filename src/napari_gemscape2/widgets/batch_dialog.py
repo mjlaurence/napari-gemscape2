@@ -38,6 +38,13 @@ both steps and every movie that can be run, the template too, and unticks
 "Skip movies that are up to date", so every movie is detected, tracked and
 analyzed again with the template's settings.
 
+The template must have a saved diffusion analysis: without one the
+dialog lists the movies but won't run. A batch from it would re-track
+movies without analyzing them, leaving them with nothing Pool can use --
+and any analysis they had out of date. With the analysis step unticked,
+a run that re-tracks bundles with a saved analysis says how many it
+leaves out of date, and asks before running.
+
 Movies with no results, and those whose mask changed since their results
 were saved (`results.mask_is_stale`), are ticked to start with. A movie
 whose results are already what the ticked steps would write
@@ -65,6 +72,7 @@ from qtpy.QtWidgets import (
     QLabel,
     QListWidget,
     QListWidgetItem,
+    QMessageBox,
     QPushButton,
     QVBoxLayout,
 )
@@ -85,6 +93,7 @@ from napari_gemscape2.pipeline import (
     detect_track_params_from_manifest,
 )
 from napari_gemscape2.results import (
+    DIFFUSION_SUMMARY_FILENAME,
     TRACKS_FILENAME,
     has_mask,
     has_result,
@@ -132,6 +141,8 @@ class _Output:
     no_path: str = ""
     # The bundle has tracks saved (a "Save detections" removes them).
     has_tracks: bool = False
+    # The bundle has a saved diffusion analysis, which re-tracking leaves out of date.
+    has_analysis: bool = False
     # The bundle is already what each step would write.
     detect_current: bool = False
     analysis_current: bool = False
@@ -288,7 +299,7 @@ class BatchDialog(QDialog):
             _diffusion_summary_text(self._diffusion_settings)
             if has_diffusion
             else "no saved analysis -- run it on this movie in the Diffusion analysis "
-            "widget and press Save analysis to batch it"
+            "widget and press Save analysis to batch from it"
         )
         diffusion_label.setWordWrap(True)
         diffusion_label.setStyleSheet("color: gray; margin-left: 22px;")
@@ -312,7 +323,8 @@ class BatchDialog(QDialog):
             two_d = mask_two_d_classes(result_dir) if self._path_1d else set()
             for job in jobs:
                 output = _Output(job, has_bundle=has_result(job.result_dir),
-                                 has_tracks=(job.result_dir / TRACKS_FILENAME).exists())
+                                 has_tracks=(job.result_dir / TRACKS_FILENAME).exists(),
+                                 has_analysis=(job.result_dir / DIFFUSION_SUMMARY_FILENAME).exists())
                 output.unpainted = job.region is not None and job.region not in painted
                 # A region the movie's mask marks as 2D is run in 2D: it needs no path.
                 if self._path_1d and not (job.region is not None and job.region in two_d):
@@ -367,7 +379,7 @@ class BatchDialog(QDialog):
             "run, and unticks \"Skip movies that are up to date\". Replaces their results.\n"
             "The way to rebuild a region after Check… finds damaged or out-of-date bundles."
         )
-        self.redo_button.setEnabled(can_detect)
+        self.redo_button.setEnabled(can_detect and has_diffusion)
         self.redo_button.clicked.connect(self.redo_all)
         select_row = QHBoxLayout()
         select_row.addWidget(QLabel("Movies:"))
@@ -490,14 +502,28 @@ class BatchDialog(QDialog):
         movies = self._checked_movies()
         outputs = [output for movie in movies for output in self._runnable(movie)]
         steps = detect or diffusion
-        self.run_button.setEnabled(bool(outputs) and steps)
+        self.run_button.setEnabled(bool(outputs) and steps and self.has_analysis())
         self.run_button.setText(f"Run {len(movies)}" if movies else "Run")
         overwritten = sum(output.has_bundle and not (skip and output.detect_current) for output in outputs)
         every = [item.data(Qt.ItemDataRole.UserRole) for item in self._items()]
         n_blocked = sum(all(output.blocked(detect) for output in movie.outputs) for movie in every)
         notes = []
+        if not self.has_analysis():
+            notes.append(
+                "This movie has no saved diffusion analysis, so it can't be a batch template: the movies "
+                "would be re-tracked but not analyzed, leaving nothing Pool can use. Run the Diffusion "
+                "analysis on it and press Save analysis, or batch from a movie that has one."
+            )
         if detect and overwritten:
             notes.append(f"{overwritten} of these already have results -- detect+track replaces them.")
+        outdated = self.analyses_left_outdated()
+        if outdated:
+            notes.append(
+                f"{outdated} of these {'has' if outdated == 1 else 'have'} a saved diffusion analysis that "
+                "re-tracking without the analysis step leaves out of date: Pool can't use "
+                f"{'it' if outdated == 1 else 'them'} until analyzed again. Tick Diffusion analysis to redo "
+                f"{'it' if outdated == 1 else 'them'} too."
+            )
         if not steps:
             notes.append("Pick at least one step.")
         if self._region_classes and n_blocked:
@@ -508,6 +534,46 @@ class BatchDialog(QDialog):
                 else f"{n_blocked} movie{'s' if n_blocked != 1 else ''} can't be run without detect + track."
             )
         self.warning.setText(" ".join(notes))
+
+    def has_analysis(self) -> bool:
+        """Whether the template has a saved diffusion analysis: a batch needs one to run."""
+        return self._diffusion_settings is not None
+
+    def analyses_left_outdated(self) -> int:
+        """How many bundles the ticked run would re-track without analyzing them again, out of the
+        saved analyses they have: detect+track on, the analysis step off."""
+        detect, diffusion, skip = self._steps()
+        if not detect or diffusion:
+            return 0
+        return sum(
+            output.has_analysis and not (skip and output.detect_current)
+            for movie in self._checked_movies()
+            for output in self._runnable(movie)
+        )
+
+    def accept(self) -> None:
+        if not self.has_analysis():
+            return
+        outdated = self.analyses_left_outdated()
+        if outdated and not self._confirm_outdated(outdated):
+            return
+        super().accept()
+
+    def _confirm_outdated(self, outdated: int) -> bool:
+        """Ask before a run that leaves `outdated` saved analyses out of date."""
+        one = outdated == 1
+        answer = QMessageBox.warning(
+            self,
+            "Batch from this movie",
+            f"{outdated} of the movies to run {'has' if one else 'have'} a saved diffusion analysis. "
+            f"This run re-tracks {'it' if one else 'them'} without analyzing again, so "
+            f"{'that analysis' if one else 'those analyses'} will be out of date and Pool will leave "
+            f"{'it' if one else 'them'} out until analyzed again.\n\n"
+            "Tick Diffusion analysis to analyze them in this run.\n\nRun detect + track anyway?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel,
+        )
+        return answer == QMessageBox.StandardButton.Yes
 
     def _checked_movies(self) -> list[_Movie]:
         return [

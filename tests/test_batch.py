@@ -810,3 +810,58 @@ def test_the_diffusion_widget_analyzes_one_region_at_a_time_and_says_which(qtbot
     assert widget._shown_bundle == axon and widget.bundle_picker.currentIndex() == 1
     assert entries() == ["axon", "cell body — its saved results"]
     assert set(diffusion._diffkit_tracks["track_id"].unique().to_list()) and not diffusion.analysis_unsaved
+
+
+@needs_qt
+def test_a_batch_needs_a_template_with_a_saved_analysis_and_asks_before_leaving_analyses_out_of_date(
+    qtbot, tmp_path, monkeypatch
+):
+    from qtpy.QtCore import Qt
+
+    from napari_gemscape2.widgets.batch_dialog import BatchDialog
+
+    results = tmp_path / "results"
+    for seed, name in enumerate(("template", "analyzed")):
+        _movie(tmp_path / f"{name}.ome.tif", seed)
+        detect_track_bundle(tmp_path / f"{name}.ome.tif", results / name, PARAMS, packages={})
+    analyze_bundle(results / "analyzed", DiffusionSettings())
+    entries = [(tmp_path / f"{name}.ome.tif", results / name, False) for name in ("template", "analyzed")]
+
+    def dialog_from(template):
+        dialog = BatchDialog(results / template, results, entries)
+        qtbot.addWidget(dialog)
+        return dialog
+
+    # Tracked but never analyzed: it lists the movies but won't run, not even "Redo all".
+    dialog = dialog_from("template")
+    assert not dialog.has_analysis() and not dialog.diffusion_check.isEnabled()
+    dialog.skip_check.setChecked(False)
+    dialog._check_all(True)
+    assert dialog.jobs() and not dialog.run_button.isEnabled() and not dialog.redo_button.isEnabled()
+    assert "no saved diffusion analysis" in dialog.warning.text()
+    dialog.accept()
+    assert dialog.result() != BatchDialog.DialogCode.Accepted
+
+    # A template with one runs; re-tracking an analyzed movie without the analysis step asks first.
+    dialog = dialog_from("analyzed")
+    assert dialog.has_analysis() and dialog.run_button.isEnabled() is False  # nothing ticked: both up to date
+    dialog.skip_check.setChecked(False)
+    rows = _rows(dialog)
+    rows["analyzed"].setCheckState(Qt.CheckState.Checked)
+    assert dialog.run_button.isEnabled() and dialog.analyses_left_outdated() == 0
+    assert "no saved diffusion analysis" not in dialog.warning.text()
+    dialog.diffusion_check.setChecked(False)
+    assert dialog.analyses_left_outdated() == 1 and "leaves out of date" in dialog.warning.text()
+    # The template, without an analysis of its own, isn't counted.
+    rows["template"].setCheckState(Qt.CheckState.Checked)
+    assert dialog.analyses_left_outdated() == 1
+    asked = []
+    monkeypatch.setattr(dialog, "_confirm_outdated", lambda n: asked.append(n) or False)
+    dialog.accept()
+    assert asked == [1] and dialog.result() != BatchDialog.DialogCode.Accepted
+    monkeypatch.setattr(dialog, "_confirm_outdated", lambda n: True)
+    dialog.accept()
+    assert dialog.result() == BatchDialog.DialogCode.Accepted
+    # Ticked, the analysis step redoes it: nothing to ask.
+    dialog.diffusion_check.setChecked(True)
+    assert dialog.analyses_left_outdated() == 0 and "leaves out of date" not in dialog.warning.text()

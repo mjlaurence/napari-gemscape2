@@ -598,6 +598,14 @@ written (or, for a batch within regions, orange and then green as its regions
 are). It also writes `results/batch_<template>.toml`, the config the CLI
 below reads, so the same batch can be re-run headless.
 
+The template needs a saved diffusion analysis. Without one, the dialog lists
+the movies but **Run** stays off: such a batch would re-track the movies
+without analyzing them, leaving nothing *Pool* can use, and making any analysis
+they already had out of date. Run the analysis on the template and press *Save
+analysis*, or batch from a movie that has one. With the analysis step unticked,
+a run that re-tracks movies with a saved analysis says how many it leaves out
+of date and asks before it starts.
+
 A movie whose saved results were already made with the template's settings (and
 its mask as it is now) is marked "up to date" and left out, so pressing *All*
 after adding movies or changing the template only runs what needs it. This is
