@@ -171,6 +171,7 @@ from qtpy.QtWidgets import (
 from napari_gemscape2 import path1d, units
 from napari_gemscape2.batch import (
     RegionResult,
+    bundle_holds,
     region_folders,
     region_params,
     region_results,
@@ -180,6 +181,7 @@ from napari_gemscape2.batch import (
 )
 from napari_gemscape2.results import (
     DIFFUSION_SUMMARY_FILENAME,
+    TRACKS_FILENAME,
     build_manifest,
     result_dir_for,
     has_mask,
@@ -704,6 +706,15 @@ class ExperimentListWidget(QWidget):
             "saved diffusion analysis) over other movies in this folder."
         )
         self.batch_button.clicked.connect(self._open_batch_dialog)
+        self.update_button = QPushButton("Update all…")
+        self.update_button.setToolTip(
+            "Bring every movie in this folder (or the whole project) up to date with the project's settings\n"
+            "(gemscape2_project.toml): each region painted in each movie's mask is tracked if its tracks are\n"
+            "missing or were made otherwise, and analyzed if its analysis is missing or out of date. Shows\n"
+            "what it would run, and why, first. With no project settings yet, offers to make the selected\n"
+            "movie's saved settings the project's."
+        )
+        self.update_button.clicked.connect(self._open_update_dialog)
         self.pool_button = QPushButton("Pool…")
         self.pool_button.setToolTip(
             "Pool one region's saved diffusion analyses across this folder's movies into\n"
@@ -724,6 +735,7 @@ class ExperimentListWidget(QWidget):
         button_row = QHBoxLayout()
         button_row.addWidget(self.open_button)
         button_row.addWidget(self.batch_button)
+        button_row.addWidget(self.update_button)
         button_row.addWidget(self.pool_button)
         button_row.addWidget(self.check_button)
         # Which of the row's saved bundles is on screen: a movie analyzed
@@ -956,6 +968,36 @@ class ExperimentListWidget(QWidget):
             return
         self._start_batch(dialog.plan())
 
+    def _open_update_dialog(self) -> None:
+        """"Update all…": every movie and painted region of the open folder (or the whole project) brought up
+        to date with the project's settings (`update`), run as a batch."""
+        from napari_gemscape2.widgets.update_dialog import UpdateDialog, ensure_project, survey
+
+        if self._worker is not None:
+            self.progress_label.setText("a run is in progress -- wait for it to finish")
+            return
+        folder = self.list_view.folder_path
+        if folder is None:
+            QMessageBox.information(self, "Update all", "Open a folder of movies first.")
+            return
+        item = self.list_view.currentItem()
+        # Masks being painted count: the current row's edits are saved first, as on leaving it.
+        self._autosave_regions(item)
+        settings = ensure_project(self, folder, self._current_bundle(item) if item is not None else None)
+        if settings is None:
+            return
+        plan = survey(self, settings, folder)
+        if plan is None:
+            return
+        dialog = UpdateDialog(settings, folder, plan, parent=self)
+        if dialog.exec() != UpdateDialog.DialogCode.Accepted or not dialog.plan.to_run:
+            return
+        self._start_batch(BatchPlan(
+            template=None, results_root=self.list_view.results_root, jobs=[i.job for i in dialog.plan.to_run],
+            detect_track=True, diffusion=True, write_config=False, skip_current=True, project=settings,
+            title="Update all",
+        ))
+
     def _start_batch(self, plan: BatchPlan) -> None:
         if not plan.jobs:
             return
@@ -1006,6 +1048,7 @@ class ExperimentListWidget(QWidget):
         self.list_view.setEnabled(not running)
         self.open_button.setEnabled(not running)
         self.batch_button.setEnabled(not running)
+        self.update_button.setEnabled(not running)
         self.params_panel.setEnabled(not running)
         self.batch_cancel_button.setVisible(running)
         self.batch_cancel_button.setEnabled(running)
@@ -1057,16 +1100,16 @@ class ExperimentListWidget(QWidget):
         # A movie run within several regions is several runs.
         what = "movies" if len({job.image_path for job in plan.jobs}) == len(plan.jobs) else "runs"
         headline = (
-            f"Batch finished: {n_ok} of {len(plan.jobs)} {what} done"
+            f"{plan.title} finished: {n_ok} of {len(plan.jobs)} {what} done"
             if completed
-            else f"Batch cancelled: {n_ok} of {len(plan.jobs)} {what} done"
+            else f"{plan.title} cancelled: {n_ok} of {len(plan.jobs)} {what} done"
         )
         if n_failed:
             headline += f", {n_failed} failed"
         self.progress_label.setText(headline)
         box = QMessageBox(self)
         box.setIcon(QMessageBox.Icon.Warning if n_failed else QMessageBox.Icon.Information)
-        box.setWindowTitle("Batch from this movie")
+        box.setWindowTitle(plan.title)
         box.setText(headline)
         box.setDetailedText("\n".join(self._batch_log))
         box.exec()
@@ -2672,17 +2715,37 @@ class ExperimentListWidget(QWidget):
         return item.entry.result_dir.parent / folder / item.entry.result_dir.name
 
     def _write_session(
-        self, entry: ExperimentEntry, session: PipelineSession, tracks_df: Optional[pl.DataFrame]
+        self,
+        entry: ExperimentEntry,
+        session: PipelineSession,
+        tracks_df: Optional[pl.DataFrame],
+        kept: Optional[list] = None,
+        unchanged: Optional[list] = None,
     ) -> list[tuple[Optional[str], Path, int, Optional[int]]]:
         """Write the bundles of `session` (`_session_outputs`), with
         `tracks_df` as their tracks, or the detections alone when it is
         None. Returns `(region, result_dir, n_points, n_tracks)` for each
-        one written."""
+        bundle that now holds the save.
+
+        Nothing saved is ever taken away without its replacement:
+
+        - A save of the detections alone (`kept`, a list, given) leaves a
+          bundle that already has saved tracks as it is, rather than lose
+          them, and puts `(region, result_dir)` on `kept`: "Save results"
+          replaces them, with the new tracks.
+        - A save with tracks leaves a bundle that already holds exactly
+          what it would write (`batch.bundle_holds`) as it is -- the other
+          regions of a movie re-tracked for one, say -- so the analyses
+          made from their tracks stay current. Each goes on `unchanged`
+          (when given) and among those returned."""
         outputs = self._session_outputs(entry, session, tracks_df)
         params = session_manifest_extra(session)
         packages = _package_provenance()
         written = []
         for region, result_dir, points, tracks, labels, regions in outputs:
+            if kept is not None and tracks is None and (result_dir / TRACKS_FILENAME).exists():
+                kept.append((region, result_dir))
+                continue
             # n_tracks comes off the session's unfiltered table; the bundle
             # is getting the filtered one (and, of a region, its share). A
             # save of the detections removes the tracks, so it claims none.
@@ -2714,6 +2777,11 @@ class ExperimentListWidget(QWidget):
             else:
                 network = None
                 own = {**own, "path_1d": None}
+            if tracks is not None and bundle_holds(result_dir, points, tracks, own, labels, regions):
+                if unchanged is not None:
+                    unchanged.append((region, result_dir))
+                written.append((region, result_dir, points.height, n_tracks))
+                continue
             manifest = build_manifest(
                 result_id=result_dir.name,
                 source_image_path=entry.image_path,
@@ -2822,23 +2890,70 @@ class ExperimentListWidget(QWidget):
         session.track_filters_used = self.params_panel.get_track_filters() or None
         session.point_filters_used = self.params_panel.get_point_filters() or None
 
+        unchanged: list = []
         try:
-            written = self._write_session(item.entry, session, tracks_df)
+            written = self._write_session(item.entry, session, tracks_df, unchanged=unchanged)
         except Exception as exc:
             self.params_panel.set_save_status(f"error: {exc}", level="error")
             return False
 
         item.entry.has_unsaved_session = False
         note = self._after_save(item, session, written, "tracks")
-        stale = _stale_analyses(written)
+        if unchanged:
+            same = {result_dir for _region, result_dir in unchanged}
+            note += (" (unchanged: left as saved)" if len(written) == 1 else
+                     f" ({', '.join(repr(region) for region, _dir in unchanged)} unchanged: left as saved)")
+            written_new = [row for row in written if row[1] not in same]
+        else:
+            written_new = written
+        stale = _stale_analyses(written_new)
+        if stale:
+            stale = self._reanalyze_after_save(written_new) or stale
         self.params_panel.set_save_status(note + stale, level="caution" if stale else "ok")
         # This bundle's points.parquet is now exactly what a "Save
-        # detections" would write anyway -- disabled so pressing it
-        # afterwards, unchanged, can't delete the tracks.parquet just
-        # written (`write_detection_result` always removes it).
+        # detections" would write anyway; disabled, as there is nothing new to save.
         self.params_panel.set_detect_save_enabled(False)
         self._show_saved(item, written, note)
         return True
+
+    def _reanalyze_after_save(self, written: list) -> str:
+        """Re-run, in the background, the diffusion analysis of the bundles just `written` whose saved one no
+        longer matches their tracks -- with the project's settings, when the folder has a project
+        (`project.find_project`) that asks for it (`reanalyze_on_save`). Returns the note for the save's
+        status line, or "" when it started nothing (the caller then says the analysis is out of date)."""
+        from napari_gemscape2.batch import BatchJob
+        from napari_gemscape2.pooling import analysis_problem
+        from napari_gemscape2.project import find_project, load_project
+
+        folder = self.list_view.folder_path
+        path = find_project(folder) if folder is not None else None
+        if path is None:
+            return ""
+        try:
+            settings = load_project(path)
+        except ValueError as exc:
+            return f" — its diffusion analysis is out of date, and the project settings can't be read: {exc}"
+        if not settings.reanalyze_on_save or self._worker is not None:
+            return ""
+        item = self._session_item
+        if item is None:
+            return ""
+        jobs = [
+            BatchJob(item.entry.image_path, result_dir, region, item.entry.result_dir if region else None)
+            for region, result_dir, *_counts in written
+            if (result_dir / DIFFUSION_SUMMARY_FILENAME).exists() and analysis_problem(result_dir)
+        ]
+        if not jobs:
+            return ""
+        plan = BatchPlan(
+            template=None, results_root=self.list_view.results_root, jobs=jobs, detect_track=False,
+            diffusion=True, write_config=False, project=settings,
+            title="Re-analysis of the re-saved tracks",
+        )
+        # Once the save has finished putting its bundles on screen.
+        QTimer.singleShot(0, lambda: self._start_batch(plan) if self._worker is None else None)
+        names = ", ".join(repr(job.region) for job in jobs if job.region) or "its"
+        return f" — re-running the diffusion analysis of {names} with the project's settings"
 
     def _save_detection_result(self, item: Optional[ExperimentItem] = None) -> bool:
         """Write points.parquet + manifest.json alone for the stepwise
@@ -2848,12 +2963,11 @@ class ExperimentListWidget(QWidget):
         row's own bundle, or one per region. Returns whether it was
         written.
 
-        Removes any tracks.parquet a bundle already had
-        (`results.write_detection_result`): those tracks were linked from
-        whatever points.parquet said before this call, and points.parquet
-        just changed under it. Use "Save results" (`_save_result`) once
-        tracking has been (re-)run to get a bundle with tracks in it
-        again."""
+        Never takes saved tracks away: a bundle that already has them is
+        left as it is (`_write_session`), tracks, analysis and all, and
+        "Save results" (`_save_result`), once tracking has been (re-)run,
+        replaces it whole. So the detections go only to bundles that have
+        no tracks yet."""
         item = item if item is not None else self.list_view.currentItem()
         session = self._session if (item is not None and self._session_item is item) else None
         if session is None or session.points_df is None:
@@ -2865,10 +2979,22 @@ class ExperimentListWidget(QWidget):
         session.point_filters_used = self.params_panel.get_point_filters() or None
         self._take_region_names(session)
 
+        kept: list = []
         try:
-            written = self._write_session(item.entry, session, None)
+            written = self._write_session(item.entry, session, None, kept=kept)
         except Exception as exc:
             self.params_panel.set_detect_save_status(f"error: {exc}", level="error")
+            return False
+
+        keep_note = ""
+        if kept:
+            named = [repr(region) for region, _dir in kept if region is not None]
+            keep_note = (
+                f"left {', '.join(named) if named else 'the saved bundle'} as saved, tracks and all"
+                " — Track, then \"Save results\" replaces them"
+            )
+        if not written:
+            self.params_panel.set_detect_save_status("nothing written: " + keep_note, level="caution")
             return False
 
         # An unsaved link result, if any, is still unsaved -- only the
@@ -2877,6 +3003,8 @@ class ExperimentListWidget(QWidget):
         item.entry.has_unsaved_session = still_unsaved
         note = self._after_save(item, session, written, "detections")
         stale = _stale_analyses(written)
+        if keep_note:
+            note = f"{note}; {keep_note}"
         self.params_panel.set_detect_save_status(note + stale, level="caution" if stale else "ok")
         if len(written) == 1 or not still_unsaved:
             self._show_saved(item, written, note, tracks=False)

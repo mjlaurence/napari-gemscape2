@@ -56,9 +56,11 @@ from napari_gemscape2.pipeline import (
 )
 from napari_gemscape2.regions import Regions, keep_classes, label_points
 from napari_gemscape2.results import (
+    POINTS_FILENAME,
     TRACKS_FILENAME,
     build_manifest,
     has_result,
+    load_diffusion_summary,
     load_manifest,
     load_mask,
     load_regions,
@@ -390,7 +392,7 @@ def detect_track_is_current(
             _labels, regions = movie_mask(mask_dir or result_dir, region_classes)
             if regions is not None and regions.all_two_d():
                 params = replace(params, path_1d=None)
-        if _settings_key(DetectTrackParams(**detect_track_params_from_manifest(manifest))) != _settings_key(params):
+        if _settings_key(saved_detect_params(manifest, params)) != _settings_key(params):
             return False
         # A batch runs every frame of the first channel and plane.
         n_frames = saved.get("n_frames_in_file")
@@ -401,6 +403,154 @@ def detect_track_is_current(
         return not mask_changed(result_dir, region_classes, mask_dir)
     except (OSError, TypeError, ValueError, KeyError):
         # Unreadable, or a movie this run could not use: not current.
+        return False
+
+
+@dataclass
+class BatchJob:
+    """One run of a batch, "Update all" or `gemscape2 update`: a movie, within one region of its mask or over
+    the whole field."""
+
+    image_path: Path
+    # Where the bundle is written.
+    result_dir: Path
+    # The region this run is within, None for one over the whole field. The bundle is then in the region's
+    # own results folder, and the movie's mask in `mask_dir`.
+    region: Optional[str] = None
+    mask_dir: Optional[Path] = None
+
+    @property
+    def region_classes(self) -> Optional[list[str]]:
+        return [self.region] if self.region else None
+
+    @property
+    def label(self) -> str:
+        return f"{self.image_path.name} [{self.region}]" if self.region else self.image_path.name
+
+
+def analysis_current(result_dir: str | Path, settings) -> bool:
+    """`diffusion_batch.analysis_is_current`, for a run within a region taking an analysis saved in the
+    widget as current too: one saved without `region_classes`, of a bundle made within that region alone --
+    its tracks are the region's, so the analysis over all of them is the one within the region."""
+    from napari_gemscape2.diffusion_batch import analysis_is_current
+
+    if analysis_is_current(result_dir, settings):
+        return True
+    if not settings.region_classes:
+        return False
+    summary = load_diffusion_summary(result_dir) or {}
+    within = result_class_names(result_dir) or []
+    if summary.get("region_classes") is None and within and set(within) <= set(settings.region_classes):
+        return analysis_is_current(result_dir, replace(settings, region_classes=None))
+    return False
+
+
+def saved_detect_params(manifest: dict, params: Optional[DetectTrackParams] = None) -> DetectTrackParams:
+    """The settings a bundle was made with (`detect_track_params_from_manifest`), as `params` would be
+    compared with them: a camera gain the run estimated from its own movie is that movie's, not a setting,
+    so it is left out when `params` set none either (each movie estimates its own)."""
+    record = detect_track_params_from_manifest(manifest)
+    gain_unset = params is None or (params.camera_kwargs or {}).get("gain") is None
+    if gain_unset and (manifest.get("params") or {}).get("gain_source") == "estimated" and record.get("camera_kwargs"):
+        record["camera_kwargs"] = {k: v for k, v in record["camera_kwargs"].items() if k != "gain"}
+    return DetectTrackParams(**record)
+
+
+def settings_differences(manifest: dict, params: DetectTrackParams) -> list[str]:
+    """The names of the settings a bundle was made with that differ from `params`."""
+    saved, wanted = _settings_key(saved_detect_params(manifest, params)), _settings_key(params)
+    return sorted(key for key in set(saved) | set(wanted) if saved.get(key) != wanted.get(key))
+
+
+def run_job(
+    image_path: Path,
+    result_dir: Path,
+    detect_params: Optional[DetectTrackParams],
+    diffusion_settings,
+    *,
+    packages: dict,
+    region_classes: Optional[Sequence[str]] = None,
+    mask_dir: Optional[Path] = None,
+    skip_current: bool = True,
+    detect_progress: Optional[ProgressCallback] = None,
+    diffusion_progress=None,
+    cancel_event: Optional[threading.Event] = None,
+) -> tuple[list[str], Optional[int]]:
+    """One movie's run (within `region_classes`, when given) -- the step a batch, "Update all" and the CLI's
+    `update` share: detect+track with `detect_params` unless the bundle's tracks are already what it would
+    write (`detect_track_is_current`, with `skip_current`), then the diffusion analysis with
+    `diffusion_settings` (a `DiffusionSettings`) unless current (`analysis_is_current`). New tracks always get
+    a new analysis. Either step is left out when its settings are None. Returns the run's notes and the number
+    of tracks written (None when it did not track). Raises what the steps raise; writes a bundle only whole."""
+    from napari_gemscape2 import units
+    from napari_gemscape2.diffusion_batch import analyze_bundle
+
+    notes: list[str] = []
+    n_tracks = None
+    tracked = False
+    if detect_params is not None and skip_current and detect_track_is_current(
+        result_dir, detect_params, region_classes, mask_dir
+    ):
+        notes.append("detect+track up to date")
+    elif detect_params is not None:
+        extra = detect_track_bundle(
+            image_path, result_dir, detect_params, packages=packages, progress_callback=detect_progress,
+            cancel_event=cancel_event, region_classes=region_classes, mask_dir=mask_dir,
+        )
+        tracked = True
+        n_tracks = extra["n_tracks"]
+        notes.append(f"{extra['n_points']} points, {extra['n_tracks']} tracks")
+        notes.extend(f"! {note}" for note in extra.get("metadata_notes") or ())
+    if diffusion_settings is not None and skip_current and not tracked and analysis_current(
+        result_dir, diffusion_settings
+    ):
+        notes.append("diffusion analysis up to date")
+    elif diffusion_settings is not None:
+        if diffusion_progress is not None:
+            diffusion_progress(0, 0)
+        report = analyze_bundle(result_dir, diffusion_settings, progress=diffusion_progress)
+        notes.append(
+            f"{report.n_fitted} of {report.n_tracks} tracks fitted, {report.n_passing} pass the filters "
+            f"(exposure {units.fmt(report.exposure_s, 'exposure_s')})"
+        )
+        if not report.units_known:
+            notes.append("! no pixel size / frame interval recorded: units are px and frames")
+    return notes, n_tracks
+
+
+def _plain(record) -> object:
+    """A record as JSON reads it back: tuples are lists, keys sorted."""
+    return json.loads(json.dumps(record, sort_keys=True, default=str))
+
+
+def bundle_holds(
+    result_dir: str | Path,
+    points: pl.DataFrame,
+    tracks: pl.DataFrame,
+    params: dict,
+    labels: Optional[np.ndarray],
+    regions: Optional[Regions],
+) -> bool:
+    """Whether the bundle in `result_dir` already holds what a save of these would write: the same detections,
+    the same tracks (their 2D table; a 1D projection follows from it and the path, recorded in `params`), the
+    same mask, and the same recorded settings (`params`, the manifest's). A save that would change none of it
+    leaves the bundle -- and the analysis made from its tracks -- as it is. Any doubt (a file that can't be
+    read) is a no."""
+    from napari_gemscape2.path1d import PATH_COLUMNS
+
+    result_dir = Path(result_dir)
+    try:
+        if not has_result(result_dir) or not (result_dir / TRACKS_FILENAME).exists():
+            return False
+        if _plain(load_manifest(result_dir).get("params")) != _plain(params):
+            return False
+        if not same_mask((labels, regions), load_regions(result_dir)):
+            return False
+        if not pl.read_parquet(result_dir / POINTS_FILENAME).equals(points):
+            return False
+        raw = tracks.drop([c for c in PATH_COLUMNS if c in tracks.columns])
+        return pl.read_parquet(result_dir / TRACKS_FILENAME).equals(raw)
+    except Exception:  # noqa: BLE001 -- unreadable: rewrite it
         return False
 
 

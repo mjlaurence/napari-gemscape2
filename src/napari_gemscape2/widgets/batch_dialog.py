@@ -41,7 +41,7 @@ analyzed again with the template's settings.
 Movies with no results, and those whose mask changed since their results
 were saved (`results.mask_is_stale`), are ticked to start with. A movie
 whose results are already what the ticked steps would write
-(`batch.detect_track_is_current`, `diffusion_batch.analysis_is_current`)
+(`batch.detect_track_is_current`, `batch.analysis_current`)
 is marked "up to date" and left out while "Skip movies that are up to
 date" is on; the worker checks again step by step, so a movie whose
 tracks are current but whose analysis is not only has the analysis run.
@@ -71,6 +71,7 @@ from qtpy.QtWidgets import (
 
 from napari_gemscape2.path1d import SPLINES_FILENAME, movie_path_image
 from napari_gemscape2.batch import (
+    BatchJob,
     detect_track_is_current,
     mask_changed,
     quoted,
@@ -97,28 +98,9 @@ from napari_gemscape2.results import (
 
 
 @dataclass
-class BatchJob:
-    image_path: Path
-    # Where the bundle is written.
-    result_dir: Path
-    # The template's region this run is within, None for a template
-    # analyzed over the whole field. The bundle is then in the region's
-    # own results folder, and the movie's mask in `mask_dir`.
-    region: Optional[str] = None
-    mask_dir: Optional[Path] = None
-
-    @property
-    def region_classes(self) -> Optional[list[str]]:
-        return [self.region] if self.region else None
-
-    @property
-    def label(self) -> str:
-        return f"{self.image_path.name} [{self.region}]" if self.region else self.image_path.name
-
-
-@dataclass
 class BatchPlan:
-    template: Path
+    # The bundle whose saved settings are run, or None for a project's (`project`).
+    template: Optional[Path]
     results_root: Path
     jobs: list[BatchJob]
     detect_track: bool
@@ -126,8 +108,13 @@ class BatchPlan:
     write_config: bool
     # Leave a step out for a movie whose results are already what it
     # would write (`batch.detect_track_is_current`,
-    # `diffusion_batch.analysis_is_current`).
+    # `batch.analysis_current`).
     skip_current: bool = True
+    # A project's settings (`project.ProjectSettings`), in place of the template's: each region's own
+    # (one of its 2D regions is run in 2D).
+    project: Optional[object] = None
+    # What the run is called in its messages.
+    title: str = "Batch from this movie"
 
 
 @dataclass
@@ -243,7 +230,8 @@ class BatchDialog(QDialog):
         parent=None,
     ) -> None:
         super().__init__(parent)
-        from napari_gemscape2.diffusion_batch import DiffusionSettings, analysis_is_current, settings_from_summary
+        from napari_gemscape2.batch import analysis_current
+        from napari_gemscape2.diffusion_batch import DiffusionSettings, settings_from_summary
 
         self.setWindowTitle("Batch from this movie")
         self.setMinimumWidth(520)
@@ -352,7 +340,7 @@ class BatchDialog(QDialog):
                     except Exception:
                         output.detect_current = False
                     try:
-                        output.analysis_current = has_diffusion and analysis_is_current(
+                        output.analysis_current = has_diffusion and analysis_current(
                             job.result_dir,
                             DiffusionSettings(**{**self._diffusion_settings, "region_classes": job.region_classes}),
                         )
@@ -561,21 +549,15 @@ def run_batch_worker(plan: BatchPlan, cancel_event: threading.Event, emitter: Ba
     """Run `plan` one movie at a time. A movie that fails is reported and
     the batch moves on; a cancel stops after the current step's next
     checkpoint. Returns whether it ran to the end."""
-    from napari_gemscape2 import units
-    from napari_gemscape2.batch import detect_track_bundle
-    from napari_gemscape2.diffusion_batch import (
-        DiffusionSettings,
-        analysis_is_current,
-        analyze_bundle,
-        settings_from_summary,
-    )
+    from napari_gemscape2.batch import run_job
+    from napari_gemscape2.diffusion_batch import DiffusionSettings, settings_from_summary
 
-    detect_params = (
-        DetectTrackParams(**detect_track_params_from_manifest(load_manifest(plan.template)))
-        if plan.detect_track
-        else None
-    )
-    diffusion_template = settings_from_summary(load_diffusion_summary(plan.template) or {}) if plan.diffusion else None
+    project = plan.project
+    detect_params = diffusion_template = None
+    if project is None and plan.detect_track:
+        detect_params = DetectTrackParams(**detect_track_params_from_manifest(load_manifest(plan.template)))
+    if project is None and plan.diffusion:
+        diffusion_template = settings_from_summary(load_diffusion_summary(plan.template) or {})
     if plan.detect_track:
         import spotsolve
         import napari_gemscape2
@@ -598,49 +580,24 @@ def run_batch_worker(plan: BatchPlan, cancel_event: threading.Event, emitter: Ba
         if cancel_event.is_set():
             return False
         emitter.job_started.emit(index, job.label)
-        notes: list[str] = []
         try:
-            # Within the job's region alone, when the template has regions.
-            diffusion_settings = (
-                DiffusionSettings(**{**diffusion_template, "region_classes": job.region_classes})
-                if diffusion_template is not None
-                else None
+            if project is not None:
+                detect_params = project.detect_params(job.region) if plan.detect_track else None
+                diffusion_settings = project.diffusion_settings(job.region) if plan.diffusion else None
+            else:
+                # Within the job's region alone, when the template has regions.
+                diffusion_settings = (
+                    DiffusionSettings(**{**diffusion_template, "region_classes": job.region_classes})
+                    if diffusion_template is not None
+                    else None
+                )
+            notes, n_tracks = run_job(
+                job.image_path, job.result_dir, detect_params, diffusion_settings, packages=packages,
+                region_classes=job.region_classes, mask_dir=job.mask_dir, skip_current=plan.skip_current,
+                detect_progress=detect_progress, diffusion_progress=diffusion_progress, cancel_event=cancel_event,
             )
-            tracked = False
-            if detect_params is not None and plan.skip_current and detect_track_is_current(
-                job.result_dir, detect_params, job.region_classes, job.mask_dir
-            ):
-                notes.append("detect+track up to date")
-            elif detect_params is not None:
-                extra = detect_track_bundle(
-                    job.image_path,
-                    job.result_dir,
-                    detect_params,
-                    packages=packages,
-                    progress_callback=detect_progress,
-                    cancel_event=cancel_event,
-                    region_classes=job.region_classes,
-                    mask_dir=job.mask_dir,
-                )
-                tracked = True
-                emitter.bundle_written.emit(index, extra["n_tracks"])
-                notes.append(f"{extra['n_points']} points, {extra['n_tracks']} tracks")
-                notes.extend(f"! {note}" for note in extra.get("metadata_notes") or ())
-            # New tracks always need a new analysis; saved ones may have it already.
-            if diffusion_settings is not None and plan.skip_current and not tracked and analysis_is_current(
-                job.result_dir, diffusion_settings
-            ):
-                notes.append("diffusion analysis up to date")
-            elif diffusion_settings is not None:
-                emitter.progress.emit(0, 0, "diffusion likelihoods")
-                report = analyze_bundle(job.result_dir, diffusion_settings, progress=diffusion_progress)
-                notes.append(
-                    f"{report.n_fitted} of {report.n_tracks} tracks fitted, "
-                    f"{report.n_passing} pass the filters "
-                    f"(exposure {units.fmt(report.exposure_s, 'exposure_s')})"
-                )
-                if not report.units_known:
-                    notes.append("! no pixel size / frame interval recorded: units are px and frames")
+            if n_tracks is not None:
+                emitter.bundle_written.emit(index, n_tracks)
             if job.region:
                 notes.append(f"in {job.result_dir}")
         except PipelineCancelled:

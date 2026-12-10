@@ -462,7 +462,9 @@ class _DetectTab(QWidget):
             "Write points.parquet (every detection, unfiltered) and\n"
             "manifest.json alone -- usable as soon as detect has run, before\n"
             "tracking. Removes any tracks.parquet this bundle already had,\n"
-            "since it was linked from whatever points.parquet said before.\n\n"
+            "since it was linked from whatever points.parquet said before.\n"
+            "A run over several regions leaves the bundles of regions that\n"
+            "already have saved tracks alone; Save results rewrites them.\n\n"
             "Nothing is written until you press this.",
         )
         self.save_button.clicked.connect(self.saveRequested.emit)

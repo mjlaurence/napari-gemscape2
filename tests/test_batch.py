@@ -587,6 +587,88 @@ def test_a_movie_run_within_regions_is_saved_to_each_regions_folder(qtbot, tmp_p
 
 
 @needs_qt
+def test_saving_detections_over_several_regions_leaves_the_tracks_of_the_others_alone(qtbot, tmp_path):
+    """Saving detections while setting up one region of a movie painted with several does not take the
+    saved tracks of the others away: their bundles are left as they are, and "Save results" rewrites them."""
+    from napari.components import ViewerModel
+
+    from napari_gemscape2.widgets.experiment_list import ExperimentListWidget
+
+    results = tmp_path / "results"
+    _movie(tmp_path / "first.ome.tif", 0)
+    widget = ExperimentListWidget(ViewerModel())
+    qtbot.addWidget(widget)
+    widget.list_view.load_folder(tmp_path)
+    (item,) = widget.list_view.items()
+    own = item.entry.result_dir
+    _session(widget, item, qtbot, _two_halves())
+    assert widget._save_result()
+    cell, axon = results / "cell body" / own.name, results / "axon" / own.name
+    (axon / "tracks.parquet").unlink()  # the region being set up: detections alone so far
+    kept = {name: (cell / name).stat().st_mtime_ns for name in ("points.parquet", "tracks.parquet", "manifest.json")}
+
+    session = _session(widget, item, qtbot, _two_halves())
+    assert set(session.points_df["region_class"].unique()) == {"cell body", "axon"}
+    assert widget._save_detection_result()
+    assert {name: (cell / name).stat().st_mtime_ns for name in kept} == kept
+    assert "'cell body' as saved" in widget.params_panel._detect.save_status.text()
+    points, tracks, manifest, *_ = load_result(axon)
+    assert tracks.height == 0 and points["region_class"].unique().to_list() == ["axon"]
+    assert manifest["params"]["n_tracks"] is None
+
+    # Every region with saved tracks: nothing is written.
+    assert widget._save_result()
+    session = _session(widget, item, qtbot, _two_halves())
+    assert not widget._save_detection_result()
+    assert (cell / "tracks.parquet").exists() and (axon / "tracks.parquet").exists()
+
+    # One region on its own: its saved tracks stay too, until "Save results" replaces them.
+    labels, regions = _two_halves()
+    for layer in [layer for layer in widget.viewer.layers if layer.name.startswith("regions")]:
+        widget.viewer.layers.remove(layer)
+    _session(widget, item, qtbot, keep_classes(labels, regions, ["axon"]))
+    assert not widget._save_detection_result()
+    assert (axon / "tracks.parquet").exists() and (cell / "tracks.parquet").exists()
+    assert "replaces them" in widget.params_panel._detect.save_status.text()
+
+
+@needs_qt
+def test_saving_results_again_rewrites_only_the_regions_that_changed(qtbot, tmp_path):
+    """"Save results" of a movie re-tracked unchanged leaves its region bundles -- and the analyses made from
+    their tracks -- as they are; a region whose tracks changed is rewritten."""
+    from napari.components import ViewerModel
+
+    from napari_gemscape2.widgets.experiment_list import ExperimentListWidget
+
+    results = tmp_path / "results"
+    _movie(tmp_path / "first.ome.tif", 0)
+    widget = ExperimentListWidget(ViewerModel())
+    qtbot.addWidget(widget)
+    widget.list_view.load_folder(tmp_path)
+    (item,) = widget.list_view.items()
+    own = item.entry.result_dir
+    _session(widget, item, qtbot, _two_halves())
+    assert widget._save_result()
+    cell, axon = results / "cell body" / own.name, results / "axon" / own.name
+    analyze_bundle(cell, DiffusionSettings())
+    saved = {d: {f.name: f.stat().st_mtime_ns for f in d.iterdir()} for d in (cell, axon)}
+
+    _session(widget, item, qtbot, _two_halves())
+    assert widget._save_result()
+    assert {d: {f.name: f.stat().st_mtime_ns for f in d.iterdir()} for d in (cell, axon)} == saved
+    # Said once the first region's bundle is on screen.
+    qtbot.waitUntil(lambda: "unchanged" in widget.params_panel._tracking.save_status.text(), timeout=20000)
+    assert analysis_is_current(cell, DiffusionSettings())
+
+    # The axon's tracks cut short: only its bundle is written again.
+    session = _session(widget, item, qtbot, _two_halves())
+    session.tracks_df = session.tracks_df.filter(~((pl.col("region") == 2) & (pl.col("track_id") % 2 == 0)))
+    assert widget._save_result()
+    assert {f.name: f.stat().st_mtime_ns for f in cell.iterdir()} == saved[cell]
+    assert (axon / "manifest.json").stat().st_mtime_ns != saved[axon]["manifest.json"]
+
+
+@needs_qt
 @pytest.mark.parametrize("how", ["table", "layer"])
 def test_a_region_renamed_reaches_the_saved_mask_even_when_work_started_before_the_load(qtbot, tmp_path, how):
     """Naming the region "cell body" -- in the regions table, or by renaming its layer in napari's layer list --

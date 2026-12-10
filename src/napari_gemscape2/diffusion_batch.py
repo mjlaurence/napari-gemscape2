@@ -48,7 +48,7 @@ from napari_gemscape2.diffusion import (
     tracks_summary_table,
     tracks_to_diffusionkit_df,
 )
-from napari_gemscape2.fbm import analyze_fbm, fbm_options, joint_grid
+from napari_gemscape2.fbm import FBM_GRID_DEFAULTS, analyze_fbm, fbm_options, joint_grid
 from napari_gemscape2.outputs import analysis_outputs
 from napari_gemscape2.path1d import bundle_network
 from napari_gemscape2.pipeline import FilterSpec, track_features_df
@@ -268,6 +268,20 @@ def _bundle_tracks(result_dir: Path, settings: DiffusionSettings) -> _BundleTrac
     )
 
 
+def comparable(settings: DiffusionSettings) -> DiffusionSettings:
+    """`settings` as an analysis saved with them records them (`settings_from_summary` of its summary): the
+    grids with their defaults filled in, the MSD window by the settings that set it. Two settings that run the
+    same analysis compare equal so, whether a default was left out or written in."""
+    out = replace(
+        settings,
+        grid={name: getattr(settings.options(), name) for name in GRID_FIELDS},
+        alpha_D_grid={**FBM_GRID_DEFAULTS, **settings.alpha_D_grid} if settings.alpha_D_tau_ref_s is not None else {},
+    )
+    if settings.msd_lag_fraction is not None:
+        return replace(out, msd_max_lag=MSD_MAX_LAG, msd_alpha_max_lag=MSD_ALPHA_MAX_LAG)
+    return replace(out, msd_alpha_lag_fraction=MSD_ALPHA_LAG_FRACTION)
+
+
 def analysis_is_current(result_dir: str | Path, settings: DiffusionSettings) -> bool:
     """Whether the analysis saved in `result_dir` is already the one
     `analyze_bundle` would write with `settings` (a template's): the same
@@ -281,7 +295,7 @@ def analysis_is_current(result_dir: str | Path, settings: DiffusionSettings) -> 
         return False
     try:
         was = DiffusionSettings(**settings_from_summary(saved))
-        if replace(was, exposure_s=settings.exposure_s) != settings:
+        if comparable(replace(was, exposure_s=settings.exposure_s)) != comparable(settings):
             return False
         bundle = _bundle_tracks(result_dir, settings)
         # Either arc-length layout of a 1D bundle (`diffusion.saved_layouts`).

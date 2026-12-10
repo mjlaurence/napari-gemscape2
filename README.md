@@ -235,6 +235,49 @@ run measured (PSF sigma, the linked steps' rms, the MSD estimate of D). Under
 from the commit recorded when the package was installed from git. It is `null`
 for a release wheel (spotsolve's), whose version says which release it is.
 
+### One project, one setting: **Update all…** and `gemscape2 update`
+
+A project is a folder of experiments (one data folder, or a folder holding several, one per
+genotype, say) with a `gemscape2_project.toml` at its top. That file holds the one detect+track
+setting and the one diffusion analysis setting every movie and region of the project gets. Make it
+from a movie you tuned and analyzed: press **Update all…** with that movie selected (it offers to,
+and asks which folder is the project's), or run
+
+```
+gemscape2 project-init "results/cell body/movie_1" --two-d "cell body"
+```
+
+It can be edited by hand after. Besides `[detect_track]` and `[diffusion]` it holds:
+
+- `two_d_regions`: of a project run along paths, the regions run in 2D in every movie, whatever
+  each movie's mask marks.
+- `unmasked`: `"skip"` (the default) leaves movies with no mask painted out; `"whole field"`
+  runs them whole.
+- `reanalyze_on_save`: when a **Save results** rewrites a region whose saved analysis was made
+  from its old tracks, re-run that analysis with the project's settings in the background.
+
+**Update all…** (or `gemscape2 update FOLDER`) looks at every region painted in every movie's
+mask and says what each needs, and why, before it runs anything:
+
+- **track**: never tracked, tracks gone, mask repainted since, or made with other settings
+  (it names which). Tracked, then analyzed.
+- **analyze**: the tracks are current, but the analysis is missing, made from other tracks,
+  or made with other settings.
+- **blocked**: can't be run as it stands (a 1D project's movie with no path image, say).
+- **up to date**: left alone.
+
+Like `make`, it runs only what is not current, so it is safe to press any time: after painting
+new masks, after re-tracking a movie, or before pooling. `gemscape2 update FOLDER --dry-run`
+prints the same report and runs nothing.
+
+Saved results are never taken away before their replacement is written:
+
+- **Save results** rewrites only the region bundles that would change. Re-tracking a movie
+  for one region leaves the other regions' bundles, and the analyses made from their tracks,
+  as they were.
+- **Save detections** writes only to bundles with no tracks yet. A bundle with saved tracks
+  keeps them, and its analysis, until **Save results** replaces them.
+
 ### Checking bundles: `gemscape2 check` and **Check…**
 
 Every file of a bundle is saved whole or not at all: it is written to a hidden
@@ -588,6 +631,7 @@ gemscape2 detect-track config.toml   # detect + track every input
 gemscape2 diffusion config.toml      # then the diffusion analysis of each bundle
 gemscape2 pool config.toml           # then pool replicates by sample
 gemscape2 check results/             # any time: list broken or out-of-date bundles
+gemscape2 update . --dry-run        # or: what a project's settings still need run, and why
 ```
 
 Both read the same config. Relative paths in it are read from the config's

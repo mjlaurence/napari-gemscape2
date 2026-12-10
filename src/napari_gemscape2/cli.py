@@ -456,6 +456,84 @@ def view(result_dir: Path) -> None:
     launch_viewer(result_dir)
 
 
+@app.command("project-init")
+def project_init(
+    bundle: Path = typer.Argument(..., help="An analyzed results bundle whose settings every run of the project gets"),
+    folder: Path = typer.Option(
+        None, "--folder", help="The project's folder (default: the data folder the bundle's results are in)"
+    ),
+    two_d: list[str] = typer.Option(
+        [], "--two-d", help='Of a 1D project: a region always run in 2D (repeat for several, e.g. "cell body")'
+    ),
+    force: bool = typer.Option(False, "--force", help="Replace a project file already there"),
+) -> None:
+    """Write the project settings file (gemscape2_project.toml) from one analyzed bundle: its detect+track
+    settings and its saved diffusion analysis's, for every movie and region of the project (see `project`)."""
+    from napari_gemscape2.project import PROJECT_FILENAME, project_from_bundle, write_project
+
+    bundle = bundle.parent if bundle.name == "manifest.json" else bundle
+    if not has_result(bundle):
+        raise typer.BadParameter(f"no results bundle at {bundle}", param_hint="BUNDLE")
+    if folder is None:
+        # <data>/results/<movie>/ or <data>/results/<region>/<movie>/
+        folder = next((p.parent for p in bundle.resolve().parents if p.name == "results"), bundle.parent)
+    target = folder / PROJECT_FILENAME
+    if target.exists() and not force:
+        typer.echo(f"  ! {target} exists already -- edit it, or pass --force to replace it")
+        raise typer.Exit(code=1)
+    try:
+        detect, diffusion = project_from_bundle(bundle)
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc), param_hint="BUNDLE") from exc
+    write_project(target, detect, diffusion, source=bundle.as_posix(), two_d_regions=two_d)
+    typer.echo(f"wrote {target}")
+
+
+@app.command("update")
+def update(
+    folder: Path = typer.Argument(..., help="The project's folder, or a folder of movies inside it"),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Say what would run, and why; run nothing"),
+    show_current: bool = typer.Option(False, "--all", help="List the runs that are up to date too"),
+) -> None:
+    """Bring every movie under FOLDER up to date with its project's settings (gemscape2_project.toml, here or
+    in a folder above): each region painted in each movie's mask is tracked if its tracks are missing or were
+    made otherwise, and analyzed if its analysis is missing or not of those tracks and settings. What is
+    already current is left alone, and nothing is removed before its replacement is written. Exits 1 when any
+    run is blocked or fails."""
+    from napari_gemscape2.project import PROJECT_FILENAME, find_project, load_project
+    from napari_gemscape2.update import BLOCKED, plan_update, run_update
+
+    path = find_project(folder)
+    if path is None:
+        typer.echo(f"  ! no {PROJECT_FILENAME} in {folder} or above it: write one with `gemscape2 project-init "
+                   "<an analyzed bundle>`")
+        raise typer.Exit(code=1)
+    try:
+        settings = load_project(path)
+    except ValueError as exc:
+        typer.echo(f"  ! {exc}")
+        raise typer.Exit(code=1) from exc
+    typer.echo(f"project settings: {path}")
+    plan = plan_update(settings, folder)
+    typer.echo(plan.report(current=show_current))
+    blocked = bool(plan.by_action(BLOCKED))
+    if dry_run or not plan.to_run:
+        if blocked:
+            raise typer.Exit(code=1)
+        return
+
+    def on_item(index: int, total: int, item) -> None:
+        typer.echo(f"[{index + 1}/{total}] {item.action} {item.label}")
+
+    def on_done(item, ok: bool, message: str) -> None:
+        typer.echo(f"  {'' if ok else '! '}{message}")
+
+    n_ok, n_failed = run_update(plan, on_item=on_item, on_done=on_done)
+    typer.echo(f"done: {n_ok} runs brought up to date" + (f", {n_failed} failed" if n_failed else ""))
+    if n_failed or blocked:
+        raise typer.Exit(code=1)
+
+
 def main() -> None:
     app()
 
